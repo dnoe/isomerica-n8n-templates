@@ -1,0 +1,385 @@
+{
+  "name": "Automated BAI2, MT940 & camt.053 Bank Statement Reconciliation to Google Sheets",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Automated Bank Statement Reconciliation (BAI2 / MT940 / camt.053)\n\nAutomatically parse, validate, and reconcile raw bank statement files into deterministic `int64` JSON ledger entries in Google Sheets without writing brittle regex parsers or risking IEEE-754 floating-point drift.\n\n### How it works\n1. **Watch & Download:** Detects newly uploaded BAI2, SWIFT MT940, ISO 20022 `camt.053`, or NACHA files in a designated Google Drive folder.\n2. **Parse & Reconcile (`record88.dev`):** Calls `POST /v1/parse?format=auto&output=json` with `X-Strict-Reconcile: true`. Opening/closing balance mismatches trigger the Slack treasury error branch instead of writing corrupt numbers.\n3. **Dedupe & Notify:** Splits `transactions`, upserts each row by deterministic `idempotency_hash` into Google Sheets (re-uploading the same statement creates zero duplicates), and alerts Finance on credits `>= 1,000,000` minor units ($10,000).\n\n### Setup\n1. Get a free Sandbox API key (`100 files/mo`, no card required) at `https://record88.dev` and configure **Record88 Bearer Auth**.\n2. Select your Google Drive inbox folder, Google Sheet document/tab (`Transactions`), and Slack alert channel.\n\n### Customization\n- Filter pending vs. booked ISO 20022 entries by appending `&entry_status=all` to the Record88 URL.\n- Adjust the large-wire threshold (`1000000` minor units) inside **Filter High-Value Credits**.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-02",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Ingestion & Strict Balance Reconciliation\nAuto-detects BAI2 / MT940 / camt.053 / NACHA, verifies running checksums in RAM, and splits corrupted files to Treasury Slack.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-ingest-02",
+      "name": "Ingestion & Reconcile Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Idempotent Ledger Upsert & Wire Alerting\nUses `idempotency_hash` as the Google Sheets match key so overlapping daily statements never duplicate rows.",
+        "height": 100,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-ledger-02",
+      "name": "Ledger Upsert & Alerting Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1140,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_DRIVE_INBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-02",
+      "name": "Watch Bank Statements Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-download-02",
+      "name": "Download Statement File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://record88.dev/v1/parse?format=auto&output=json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Strict-Reconcile",
+              "value": "true"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-record88-02",
+      "name": "Parse & Reconcile via Record88",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_RECORD88_KEY_ID",
+          "name": "Record88 API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_TREASURY_OPS",
+          "mode": "id"
+        },
+        "text": "=Bank statement reconciliation failed in Record88 for file *{{ $('Watch Bank Statements Folder').item.json.name }}*:\n```{{ $json.error || $json.message || 'Check file integrity and X-Strict-Reconcile balance totals.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-02",
+      "name": "Alert Treasury on Checksum Mismatch",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        180
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "transactions",
+        "options": {}
+      },
+      "id": "split-tx-02",
+      "name": "Split Normalized Transactions",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_LEDGER_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Transactions",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "idempotency_hash": "={{ $json.idempotency_hash }}",
+            "value_date": "={{ $json.value_date }}",
+            "account_number": "={{ $json.account_number }}",
+            "polarity": "={{ $json.polarity }}",
+            "signed_amount": "={{ $json.signed_amount }}",
+            "amount_minor": "={{ $json.amount_minor }}",
+            "currency": "={{ $json.currency }}",
+            "counterparty_name": "={{ $json.counterparty_name }}",
+            "end_to_end_id": "={{ $json.end_to_end_id }}",
+            "remittance_info": "={{ $json.remittance_info }}",
+            "source_file": "={{ $('Watch Bank Statements Folder').item.json.name }}"
+          },
+          "matchingColumns": [
+            "idempotency_hash"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-upsert-02",
+      "name": "Append or Update Ledger by Idempotency Hash",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1420,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.polarity }}",
+              "rightValue": "credit",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "leftValue": "={{ Number($json.amount_minor) }}",
+              "rightValue": 1000000,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-large-wire-02",
+      "name": "Filter High-Value Credits",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_FINANCE_ALERTS",
+          "mode": "id"
+        },
+        "text": "=Large incoming credit reconciled in {{ $json.source_file }}:\n*Amount:* {{ $json.signed_amount }} {{ $json.currency }}\n*Account:* {{ $json.account_number }}\n*Counterparty:* {{ $json.counterparty_name || 'N/A' }}\n*Value Date:* {{ $json.value_date }}\n*Reference:* {{ $json.end_to_end_id || $json.remittance_info || $json.idempotency_hash }}",
+        "otherOptions": {}
+      },
+      "id": "slack-wire-02",
+      "name": "Notify Finance on Large Wire",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1920,
+        -60
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch Bank Statements Folder": {
+      "main": [
+        [
+          {
+            "node": "Download Statement File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Statement File": {
+      "main": [
+        [
+          {
+            "node": "Parse & Reconcile via Record88",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Reconcile via Record88": {
+      "main": [
+        [
+          {
+            "node": "Split Normalized Transactions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Treasury on Checksum Mismatch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Normalized Transactions": {
+      "main": [
+        [
+          {
+            "node": "Append or Update Ledger by Idempotency Hash",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append or Update Ledger by Idempotency Hash": {
+      "main": [
+        [
+          {
+            "node": "Filter High-Value Credits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter High-Value Credits": {
+      "main": [
+        [
+          {
+            "node": "Notify Finance on Large Wire",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

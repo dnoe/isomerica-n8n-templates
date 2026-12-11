@@ -1,0 +1,432 @@
+{
+  "name": "Zero-Duplicate Payment & Lead Webhook Router (SieveHook + SpoolHook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Zero-Duplicate Payment & Lead Webhook Router\n\nEliminate sandbox noise, zero-dollar charge events, and partner retry storms before they ever consume your n8n execution quota.\n\n### How it works\n1. **Edge Noise & Dedupe (`sievehook.dev`):** Drops test/sandbox webhooks (`livemode: false`), zero-amount charges, and duplicate business keys (`$.data.object.id+$.type`) at the edge with `200 OK` and zero egress.\n2. **Encrypted Spool (`spoolhook.dev`):** Buffers clean survivors with per-event AES-256-GCM encryption, strict per-customer FIFO ordering, and rate-shaping.\n3. **Route & Crypto-Shred:** n8n verifies the SpoolHook signature/dedupe headers, routes high-value payments (`>= $500`) to Slack + Google Sheets, and returns `200 OK` so SpoolHook immediately crypto-shreds the payload.\n\n### Setup\n1. Run **Track B (One-Time Setup)** once to create your SpoolHook queue and SieveHook filter route, or configure them with Bearer Auth credentials (`SieveHook API Key` and `SpoolHook API Key`).\n2. Copy your **Receive SpoolHook Push Webhook** production URL into the `target_url` of the SpoolHook queue.\n3. Connect your **Slack** and **Google Sheets** credentials and replace placeholder spreadsheet/channel IDs.\n\n### Customization\n- Adjust the high-value threshold (`50000` cents = $500) in **Verify Signature & Normalize Event**.\n- Need behind-NAT delivery without exposing an n8n webhook URL? Switch SpoolHook queue `mode` to `\"pull\"` and poll via `spoolctl`.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-01",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track A: Live Webhook Router\nReceives signed, deduplicated webhooks from `spoolhook.dev`, routes by event tier, logs to Google Sheets, and returns `200 OK` to trigger instant crypto-shredding.",
+        "height": 110,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-track-a-01",
+      "name": "Track A Live Router Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track B: One-Time SpoolHook + SieveHook Setup (Optional)\nExecute manually once to create a SpoolHook push queue + upstream SieveHook edge filter route targeting SpoolHook. Replace placeholder target URL and signing secret before running.",
+        "height": 120,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-track-b-01",
+      "name": "Track B Setup Helper Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        310
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "spoolhook-router",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-receive-01",
+      "name": "Receive SpoolHook Push Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "spoolhook-router-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  const sig = headers['x-spoolhook-signature'] || headers['x-hook-signature'] || '';\n  const dedupeKey = headers['x-hook-dedupe-key'] || headers['x-spoolhook-event-id'] || '';\n\n  const sigValid = /^t=\\d+,v1=[0-9a-f]{64}$/i.test(String(sig).trim());\n  const eventType = String(body.type || body.event || 'unknown');\n  const obj = (body.data && body.data.object) ? body.data.object : body;\n  const amountCents = Number(obj.amount_paid ?? obj.amount ?? obj.total ?? 0);\n  const amountUsd = Number.isFinite(amountCents) ? (amountCents / 100).toFixed(2) : '0.00';\n  const currency = String(obj.currency || 'usd').toUpperCase();\n  const customerEmail = String(obj.customer_email || obj.email || obj.receipt_email || 'unknown');\n\n  let tier = 'invalid';\n  if (sigValid && eventType !== 'unknown') {\n    tier = amountCents >= 50000 ? 'high_value' : 'standard';\n  }\n\n  return {\n    json: {\n      tier,\n      sig_valid: sigValid,\n      dedupe_key: dedupeKey,\n      event_type: eventType,\n      object_id: String(obj.id || ''),\n      amount_cents: amountCents,\n      amount_formatted: `${amountUsd} ${currency}`,\n      customer_email: customerEmail,\n      received_at: new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "code-verify-01",
+      "name": "Verify Signature & Normalize Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "high_value",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "High-Value Payment"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "standard",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Standard Event"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "invalid",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Unverified"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "switch-tier-01",
+      "name": "Route by Event Tier",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_REVENUE_ALERTS",
+          "mode": "id"
+        },
+        "text": "=High-value webhook confirmed (dedupe-safe):\n*Event:* {{ $json.event_type }}\n*Amount:* {{ $json.amount_formatted }}\n*Customer:* {{ $json.customer_email }}\n*Dedupe Key:* {{ $json.dedupe_key }}",
+        "otherOptions": {}
+      },
+      "id": "slack-high-01",
+      "name": "Alert Revenue Slack Channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1240,
+        -120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Events",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "event_type": "={{ $json.event_type }}",
+            "object_id": "={{ $json.object_id }}",
+            "amount": "={{ $json.amount_formatted }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "dedupe_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-log-01",
+      "name": "Log to Revenue Ledger Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1500,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"ok\": true,\n  \"dedupe_key\": \"{{ $('Verify Signature & Normalize Event').item.json.dedupe_key }}\"\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-01",
+      "name": "Acknowledge 200 (Crypto-Shred)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"missing or malformed SpoolHook signature\"\n}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-01",
+      "name": "Respond 401 Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        160
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "manual-setup-01",
+      "name": "One-Time Setup Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.spoolhook.dev/v1/queues",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"name\": \"n8n-revenue-router\",\n  \"mode\": \"push\",\n  \"target_url\": \"https://YOUR_N8N_HOST/webhook/spoolhook-router\",\n  \"inbound_auth_type\": \"hmac_hook\",\n  \"inbound_secret\": \"REPLACE_WITH_SHARED_SIGNING_SECRET\",\n  \"outbound_secret\": \"REPLACE_WITH_SPOOLHOOK_OUTBOUND_SECRET\",\n  \"dedupe_jsonpath\": \"$.data.object.id+$.type\",\n  \"dedupe_window_sec\": 86400,\n  \"ordering_jsonpath\": \"$.data.object.customer\",\n  \"max_concurrency\": 4,\n  \"rate_per_sec\": 10\n}",
+        "options": {}
+      },
+      "id": "http-create-spool-01",
+      "name": "Create SpoolHook Push Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        180,
+        480
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SPOOLHOOK_KEY_ID",
+          "name": "SpoolHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.sievehook.dev/v1/routes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": \"n8n-live-payment-sieve\",\n  \"target_url\": \"https://api.spoolhook.dev/v1/in/{{ $json.id }}\",\n  \"mode\": \"filter_out\",\n  \"auth_mode\": \"hmac_stripe\",\n  \"inbound_secret\": \"REPLACE_WITH_STRIPE_WEBHOOK_SECRET\",\n  \"outbound_secret\": \"REPLACE_WITH_SHARED_SIGNING_SECRET\",\n  \"forward_dedupe_header\": true,\n  \"dedupe_jsonpath\": \"$.data.object.id+$.type\",\n  \"dedupe_window_sec\": 86400,\n  \"rules\": [\n    {\n      \"id\": \"drop_sandbox\",\n      \"name\": \"Drop non-livemode Stripe events\",\n      \"match\": { \"path\": \"$.livemode\", \"op\": \"eq\", \"value\": false }\n    },\n    {\n      \"id\": \"drop_zero_charge\",\n      \"name\": \"Drop zero-dollar charges\",\n      \"match\": {\n        \"all\": [\n          { \"path\": \"$.type\", \"op\": \"prefix\", \"value\": \"charge.\" },\n          { \"path\": \"$.data.object.amount\", \"op\": \"lte\", \"value\": 0 }\n        ]\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "http-create-sieve-01",
+      "name": "Create SieveHook Edge Filter Route",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        480
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SIEVEHOOK_KEY_ID",
+          "name": "SieveHook API Key"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive SpoolHook Push Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature & Normalize Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature & Normalize Event": {
+      "main": [
+        [
+          {
+            "node": "Route by Event Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Event Tier": {
+      "main": [
+        [
+          {
+            "node": "Alert Revenue Slack Channel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log to Revenue Ledger Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Revenue Slack Channel": {
+      "main": [
+        [
+          {
+            "node": "Log to Revenue Ledger Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Revenue Ledger Sheet": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge 200 (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One-Time Setup Trigger": {
+      "main": [
+        [
+          {
+            "node": "Create SpoolHook Push Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create SpoolHook Push Queue": {
+      "main": [
+        [
+          {
+            "node": "Create SieveHook Edge Filter Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

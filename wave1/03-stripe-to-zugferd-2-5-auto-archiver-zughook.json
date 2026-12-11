@@ -1,0 +1,347 @@
+{
+  "name": "Stripe Invoice to ZUGFeRD 2.5.2 / Factur-X PDF/A-3 Auto-Archiver",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Stripe Invoice to ZUGFeRD 2.5.2 / Factur-X Auto-Archiver\n\nKeep Stripe Billing for subscriptions and taxes while automatically emitting KoSIT-validated EN 16931 PDF/A-3b + XML invoices whenever a Stripe invoice finalizes—no Merchant of Record swap or self-hosted JVM container required.\n\n### How it works\n1. **Trigger:** Listens for Stripe `invoice.finalized` webhooks.\n2. **EU / B2B Filter:** Checks that `total > 0` and either an EU billing country, customer Tax ID, or `Leitweg-ID` is present.\n3. **Render & Certify (`zughook.dev`):** Sends the Stripe invoice payload to `POST https://zughook.dev/v1/render?profile=zugferd-2.5` to assemble an EN 16931 / KoSIT-validated PDF/A-3b file with embedded Factur-X XML.\n4. **Archive, Email & Log:** Uploads the PDF/A-3 to Google Drive (for GoBD retention), emails the compliant PDF attachment via Gmail, and logs the Drive link in Google Sheets. Validation failures (missing `Leitweg-ID`, buyer address gaps) alert Slack.\n\n### Setup\n1. Create a free account (`25 invoices/mo` Sandbox) at `https://zughook.dev`, configure your Seller Legal Profile once in `https://zughook.dev/app`, and save your Bearer token in **ZugHook API Key**.\n2. Connect **Stripe Trigger**, **Google Drive**, **Gmail**, **Google Sheets**, and **Slack** credentials.\n\n### Customization\n- Change `?profile=zugferd-2.5` on the ZugHook URL to `xrechnung-3.0` for German B2G XML-only invoices.",
+        "height": 430,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-03",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Trigger, Eligibility & KoSIT-Validated Rendering\nFilters non-zero EU/B2B invoices and compiles PDF/A-3b + embedded ZUGFeRD 2.5.2 XML via ZugHook.",
+        "height": 100,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-render-03",
+      "name": "Render Pipeline Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Archival, Delivery & Audit Trail\nFans out binary PDF/A-3 to Google Drive (GoBD archival) and Gmail simultaneously, then logs the archive URL to Sheets.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-archive-03",
+      "name": "Archival & Notification Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "events": [
+          "invoice.finalized"
+        ]
+      },
+      "id": "stripe-trig-03",
+      "name": "Stripe Invoice Finalized Trigger",
+      "type": "n8n-nodes-base.stripeTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "zughook-stripe-invoice-finalized",
+      "credentials": {
+        "stripeApi": {
+          "id": "CREDENTIAL_STRIPE_ID",
+          "name": "Stripe Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Number($json.data.object.total) }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "leftValue": "={{ ['AT','BE','BG','CY','CZ','DE','DK','EE','ES','FI','FR','GR','HR','HU','IE','IT','LT','LU','LV','MT','NL','PL','PT','RO','SE','SI','SK'].includes(String($json.data.object.customer_address?.country || '').toUpperCase()) || ($json.data.object.customer_tax_ids || []).length > 0 || Boolean($json.data.object.metadata?.leitweg_id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-eu-03",
+      "name": "Check EU / B2B E-Invoice Eligibility",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://zughook.dev/v1/render?profile=zugferd-2.5",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.data.object }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "id": "http-zughook-03",
+      "name": "Render ZUGFeRD 2.5.2 PDF/A-3 via ZugHook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_ZUGHOOK_KEY_ID",
+          "name": "ZugHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_BILLING_OPS",
+          "mode": "id"
+        },
+        "text": "=ZUGFeRD rendering failed for Stripe invoice *{{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}*:\n```{{ $json.error || $json.issues || 'Check buyer address, VAT ID, or seller profile at zughook.dev/app' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-03",
+      "name": "Alert Billing on EN 16931 Validation Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1220,
+        220
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "upload",
+        "inputDataFieldName": "data",
+        "name": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}-zugferd.pdf",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "YOUR_ZUGFERD_ARCHIVE_FOLDER_ID",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "gdrive-archive-03",
+      "name": "Archive PDF/A-3 to Google Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1220,
+        -60
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.customer_email }}",
+        "subject": "=Invoice {{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }} (ZUGFeRD 2.5.2 PDF/A-3)",
+        "emailType": "text",
+        "message": "=Hello {{ $('Stripe Invoice Finalized Trigger').item.json.data.object.customer_name || 'Customer' }},\n\nAttached is your EN 16931 / ZUGFeRD 2.5.2 compliant PDF/A-3 invoice ({{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}).\n\nThank you for your business.",
+        "options": {
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "data"
+              }
+            ]
+          }
+        }
+      },
+      "id": "gmail-send-03",
+      "name": "Email Compliant Invoice to Customer",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1220,
+        90
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CREDENTIAL_GMAIL_ID",
+          "name": "Gmail Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_EINVOICE_LOG_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "E-Invoices",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "stripe_invoice_id": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}",
+            "invoice_number": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number }}",
+            "customer_email": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.customer_email }}",
+            "currency": "={{ String($('Stripe Invoice Finalized Trigger').item.json.data.object.currency || '').toUpperCase() }}",
+            "total_minor": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.total }}",
+            "drive_file_id": "={{ $json.id }}",
+            "drive_url": "={{ $json.webViewLink }}"
+          },
+          "matchingColumns": [
+            "stripe_invoice_id"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-log-03",
+      "name": "Log Archive Record to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1480,
+        -60
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Stripe Invoice Finalized Trigger": {
+      "main": [
+        [
+          {
+            "node": "Check EU / B2B E-Invoice Eligibility",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check EU / B2B E-Invoice Eligibility": {
+      "main": [
+        [
+          {
+            "node": "Render ZUGFeRD 2.5.2 PDF/A-3 via ZugHook",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Render ZUGFeRD 2.5.2 PDF/A-3 via ZugHook": {
+      "main": [
+        [
+          {
+            "node": "Archive PDF/A-3 to Google Drive",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email Compliant Invoice to Customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Billing on EN 16931 Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Archive PDF/A-3 to Google Drive": {
+      "main": [
+        [
+          {
+            "node": "Log Archive Record to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}
