@@ -103,9 +103,9 @@ def validate_file(path: pathlib.Path) -> list[str]:
 
 
 def main() -> int:
-    templates = sorted((ROOT / "wave1").glob("*.json"))
+    templates = sorted(ROOT.glob("wave*/*.json"))
     if not templates:
-        print("ERROR: no templates found under wave1/*.json", file=sys.stderr)
+        print("ERROR: no templates found under wave*/*.json", file=sys.stderr)
         return 2
 
     failures = 0

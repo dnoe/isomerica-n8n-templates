@@ -1,0 +1,317 @@
+{
+  "name": "EDI X12 850 PO to Google Sheets & 997 Ack Generator (x12hook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EDI X12 850 Purchase Order Intake & 997 Ack\n\nEliminate brittle custom EDI parsing in n8n Code nodes. Automatically parse inbound X12 850 purchase orders into domain JSON with strict validation and instant 997 Functional Acknowledgments.\n\n### How it works\n1. **Watch & Download:** Triggers when a partner `.edi` / `.x12` purchase order lands in Google Drive.\n2. **Parse & Synthesize 997 (`x12hook.dev`):** Sends raw X12 to `POST https://x12hook.dev/v1/parse?ack=997&strict=true`. Strict structural/checksum failures route to Slack instead of corrupting downstream tables.\n3. **Archive 997 & Log Line Items:** Splits normalized PO line items (`line_items` / `items`) into Google Sheets and archives the synthesized `997` X12 acknowledgment to Google Drive.\n\n### Setup\n1. Get a free Sandbox key (`https://x12hook.dev`) and add it under **x12hook API Key** (`httpBearerAuth`).\n2. Select your inbound & acknowledgment Google Drive folders, Google Sheet tab (`X12 Orders`), and Slack `#edi-alerts` channel.\n\n### Customization\n- Swap `ack=997` for `ack=999` if exchanging HIPAA / 5010 implementation acknowledgments.\n- Pair downstream targets with `sievehook.dev` to drop `ISA15=T` test envelopes automatically.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-04",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Ingestion, X12 Parse & Strict Error Routing\nDownloads raw X12 EDI files and parses with `strict=true` + `ack=997`. Malformed envelopes route to Slack.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-parse-04",
+      "name": "Parse & Error Branch Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 997 Ack Storage & ERP Line-Item Ledger\nArchives the generated 997 Functional Acknowledgment to Drive while logging parsed PO lines into Google Sheets.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-out-04",
+      "name": "Ack Archive & Ledger Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_X12_INBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-04",
+      "name": "Watch X12 Inbox Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-dl-04",
+      "name": "Download X12 EDI File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://x12hook.dev/v1/parse?ack=997&strict=true",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-x12-04",
+      "name": "Parse X12 & Generate 997 via x12hook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_X12HOOK_KEY_ID",
+          "name": "x12hook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_EDI_ALERTS",
+          "mode": "id"
+        },
+        "text": "=X12 strict validation failed for *{{ $('Watch X12 Inbox Folder').item.json.name }}*:\n```{{ $json.error || $json.issues || 'Check ISA/GS/ST control numbers and segment syntax.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-04",
+      "name": "Alert EDI Ops on X12 Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $input.first().json;\nconst lines = res.line_items || res.items || (res.document && res.document.items) || [];\nconst poNumber = res.po_number || (res.document && res.document.po_number) || $('Watch X12 Inbox Folder').first().json.name;\nconst buyer = res.buyer_name || res.sender_isa_id || '';\nif (!lines.length) {\n  return [{ json: { po_number: poNumber, buyer, line_no: 1, sku: 'SUMMARY', qty: 0, unit_price: res.total_amount || '0.00', currency: res.currency || 'USD' } }];\n}\nreturn lines.map((line, i) => ({\n  json: {\n    po_number: poNumber,\n    buyer,\n    line_no: line.line_number || i + 1,\n    sku: line.sku || line.product_id || '',\n    qty: line.quantity || line.qty || 0,\n    unit_price: line.unit_price || line.price || '0.00',\n    currency: res.currency || 'USD'\n  }\n}));"
+      },
+      "id": "code-lines-04",
+      "name": "Extract Normalized X12 Line Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_X12_ORDERS_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "X12 Orders",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "po_number": "={{ $json.po_number }}",
+            "buyer": "={{ $json.buyer }}",
+            "line_no": "={{ $json.line_no }}",
+            "sku": "={{ $json.sku }}",
+            "qty": "={{ $json.qty }}",
+            "unit_price": "={{ $json.unit_price }}",
+            "currency": "={{ $json.currency }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-po-04",
+      "name": "Log PO Lines to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        -60
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "createFromText",
+        "content": "={{ $json.ack || $json.ack_x12 || '' }}",
+        "name": "={{ $('Watch X12 Inbox Folder').item.json.name }}.997.edi",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "YOUR_997_OUTBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "gdrive-ack-04",
+      "name": "Save Generated 997 Ack to Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1180,
+        80
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch X12 Inbox Folder": {
+      "main": [
+        [
+          {
+            "node": "Download X12 EDI File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download X12 EDI File": {
+      "main": [
+        [
+          {
+            "node": "Parse X12 & Generate 997 via x12hook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse X12 & Generate 997 via x12hook": {
+      "main": [
+        [
+          {
+            "node": "Extract Normalized X12 Line Items",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Save Generated 997 Ack to Drive",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert EDI Ops on X12 Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Normalized X12 Line Items": {
+      "main": [
+        [
+          {
+            "node": "Log PO Lines to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

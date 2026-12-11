@@ -1,0 +1,334 @@
+{
+  "name": "Fleet GPS Geofence & Speeding Alert Pipeline (gpshook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Fleet GPS Geofence & Speeding Alert Pipeline\n\nIngest hardware tracker telemetry from Teltonika (Codec 8/8E/16), Queclink @Track, Concox GT06, and CalAmp devices via `gpshook.dev` with real-time speeding/geofence escalation and clean trip logging.\n\n### How it works\n1. **Receive Telemetry Webhook:** Receives HMAC-signed `gpshook.telemetry/v1` JSON webhooks decoded from persistent TCP/UDP device sockets.\n2. **Verify & Evaluate Rules:** Validates `X-Hook-Signature` format, extracts IMEI, speed (`km/h`), coordinates, and checks speed `>= 120 km/h` or geofence breach flags.\n3. **Alert Dispatch & Log:** Routes speeding/geofence violations to Dispatch Slack, logs all pings to Google Sheets, and replies `200 OK`.\n\n### Setup\n1. Register up to 5 trackers free on `https://gpshook.dev` and configure your webhook destination to point at **Receive gpshook Telemetry Webhook**.\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Add an HTTP Request node on the violation branch calling `POST https://gpshook.dev/v1/devices/{imei}/command` to send downlink Codec 12 / AT+GT immobilizer or buzzer commands.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-11",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Signature Verification & Threshold Evaluation\nNormalizes Teltonika/Queclink telemetry and checks speed (> 120 km/h) or geofence flags.",
+        "height": 100,
+        "width": 700,
+        "color": 7
+      },
+      "id": "note-eval-11",
+      "name": "Telemetry Eval Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Dispatch Escalation & Trip Ledger\nSends immediate Slack dispatch alerts for violations while logging clean trips to Google Sheets.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-log-11",
+      "name": "Dispatch & Ledger Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gpshook-telemetry",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-gps-11",
+      "name": "Receive gpshook Telemetry Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "gpshook-telemetry-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  const sig = headers['x-hook-signature'] || headers['x-gpshook-signature'] || '';\n  const sigOk = /^t=\\d+,v1=[0-9a-f]{64}$/i.test(String(sig).trim());\n  const speedKmh = Number(body.speed_kmh ?? body.speed ?? 0);\n  const geofenceAlert = Boolean(body.geofence_breach || body.alarm === 'geofence');\n  return {\n    json: {\n      sig_ok: sigOk,\n      imei: String(body.imei || body.device_id || 'unknown'),\n      lat: body.lat ?? body.latitude ?? 0,\n      lon: body.lon ?? body.longitude ?? 0,\n      speed_kmh: speedKmh,\n      geofence_breach: geofenceAlert,\n      is_violation: sigOk && (speedKmh >= 120 || geofenceAlert),\n      recorded_at: String(body.timestamp || new Date().toISOString())\n    }\n  };\n});"
+      },
+      "id": "code-gps-11",
+      "name": "Extract Telemetry & Check Speed Limit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.sig_ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-sig-11",
+      "name": "Verify Webhook Signature Presence",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.is_violation }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-viol-11",
+      "name": "Filter Speeding or Geofence Alerts",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_FLEET_DISPATCH",
+          "mode": "id"
+        },
+        "text": "=Fleet violation detected for IMEI *{{ $json.imei }}*:\n*Speed:* {{ $json.speed_kmh }} km/h\n*Geofence Breach:* {{ $json.geofence_breach }}\n*Coords:* {{ $json.lat }}, {{ $json.lon }}",
+        "otherOptions": {}
+      },
+      "id": "slack-viol-11",
+      "name": "Alert Dispatch Slack on Violation",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        -120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_FLEET_LOG_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Telemetry",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "imei": "={{ $('Extract Telemetry & Check Speed Limit').item.json.imei }}",
+            "lat": "={{ $('Extract Telemetry & Check Speed Limit').item.json.lat }}",
+            "lon": "={{ $('Extract Telemetry & Check Speed Limit').item.json.lon }}",
+            "speed_kmh": "={{ $('Extract Telemetry & Check Speed Limit').item.json.speed_kmh }}",
+            "violation": "={{ $('Extract Telemetry & Check Speed Limit').item.json.is_violation }}",
+            "recorded_at": "={{ $('Extract Telemetry & Check Speed Limit').item.json.recorded_at }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-gps-11",
+      "name": "Log Telemetry Point to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1700,
+        -40
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-11",
+      "name": "Acknowledge Telemetry 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1960,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"invalid webhook signature\"\n}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-11",
+      "name": "Respond 401 Invalid Signature",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1180,
+        160
+      ]
+    }
+  ],
+  "connections": {
+    "Receive gpshook Telemetry Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Telemetry & Check Speed Limit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Telemetry & Check Speed Limit": {
+      "main": [
+        [
+          {
+            "node": "Verify Webhook Signature Presence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Webhook Signature Presence": {
+      "main": [
+        [
+          {
+            "node": "Filter Speeding or Geofence Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Invalid Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Speeding or Geofence Alerts": {
+      "main": [
+        [
+          {
+            "node": "Alert Dispatch Slack on Violation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Telemetry Point to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Dispatch Slack on Violation": {
+      "main": [
+        [
+          {
+            "node": "Log Telemetry Point to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Telemetry Point to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Telemetry 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

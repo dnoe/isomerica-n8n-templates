@@ -1,0 +1,369 @@
+{
+  "name": "Air Cargo FWB/FSU Milestone Tracker & ICS2 Alerting (cargohook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Air Cargo FWB/FSU Milestone Tracker & ICS2 Compliance\n\nConvert IATA Cargo-IMP messages (FWB, FHL, FSU, FFM) into structured JSON with EU ICS2 pre-flight audit checks and instant operations alerting.\n\n### How it works\n1. **Watch & Download:** Detects incoming `.imp` / `.txt` Cargo-IMP telex files uploaded to Google Drive (or connect a webhook from `@in.cargohook.dev`).\n2. **Parse & ICS2 Audit (`cargohook.dev`):** Calls `POST https://cargohook.dev/v1/parse` (`httpBearerAuth`). Malformed Type B or AWB Mod-7 checksum errors route to Slack.\n3. **Alert & Log:** If EU ICS2 warnings or delay/exception milestones (`DIS`, `NFD`) are detected, notifies Ops Slack + Gmail before logging all milestones into Google Sheets.\n\n### Setup\n1. Get a free `250 units/mo` Sandbox key via `https://cargohook.dev` and configure **cargohook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Call `POST https://cargohook.dev/v1/convert?to=onerecord` to emit IATA ONE Record JSON-LD instead.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-08",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Cargo-IMP Ingestion & AWB Mod-7 Parse\nDownloads Type B Cargo-IMP messages and parses via `cargohook.dev`, routing framing errors to Slack.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-parse-08",
+      "name": "Cargo Parse Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### ICS2 Warning Escalation & Shipment Log\nFlags EU ICS2 customs issues or exceptions (`DIS`) via Slack + Email and records milestones in Google Sheets.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-alert-08",
+      "name": "Milestone Alerting Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1140,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_CARGO_INBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-08",
+      "name": "Watch Cargo-IMP Drop Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-dl-08",
+      "name": "Download Cargo-IMP File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cargohook.dev/v1/parse",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-cargo-08",
+      "name": "Parse Cargo-IMP & ICS2 Audit via cargohook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_CARGOHOOK_KEY_ID",
+          "name": "cargohook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_AIR_CARGO_OPS",
+          "mode": "id"
+        },
+        "text": "=Cargo-IMP parse error for *{{ $('Watch Cargo-IMP Drop Folder').item.json.name }}*:\n```{{ $json.error || 'Check AWB Mod-7 check digit or Type B 69-char framing.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-08",
+      "name": "Alert Ops on Type B Parse Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.ics2_warnings || []).length > 0 || ['DIS','NFD','AWD'].includes(String($json.milestone_code || $json.status_code || '').toUpperCase()) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-alert-08",
+      "name": "Check ICS2 Warning or Exception Milestone",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_AIR_CARGO_OPS",
+          "mode": "id"
+        },
+        "text": "=Air Cargo exception / EU ICS2 alert for AWB *{{ $json.awb || $json.mawb || $('Watch Cargo-IMP Drop Folder').item.json.name }}*:\n*Milestone:* {{ $json.milestone_code || $json.message_type }}\n*ICS2 Findings:* {{ JSON.stringify($json.ics2_warnings || []) }}",
+        "otherOptions": {}
+      },
+      "id": "slack-warn-08",
+      "name": "Alert Cargo Desk in Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        -100
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "customs-ops@company.example",
+        "subject": "=ICS2 / Cargo Exception Alert: AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || $('Watch Cargo-IMP Drop Folder').item.json.name }}",
+        "emailType": "text",
+        "message": "=Review AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || '' }} milestone/ICS2 diagnostics immediately:\n\n{{ JSON.stringify($('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json, null, 2) }}",
+        "options": {}
+      },
+      "id": "gmail-alert-08",
+      "name": "Email Customs Broker Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1700,
+        -100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CREDENTIAL_GMAIL_ID",
+          "name": "Gmail Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_CARGO_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "AWB Milestones",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "awb": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.mawb || '' }}",
+            "message_type": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.message_type || '' }}",
+            "origin": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.origin || '' }}",
+            "destination": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.destination || '' }}",
+            "milestone": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.milestone_code || '' }}",
+            "file_name": "={{ $('Watch Cargo-IMP Drop Folder').item.json.name }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-cargo-08",
+      "name": "Log AWB Milestone to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        80
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch Cargo-IMP Drop Folder": {
+      "main": [
+        [
+          {
+            "node": "Download Cargo-IMP File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Cargo-IMP File": {
+      "main": [
+        [
+          {
+            "node": "Parse Cargo-IMP & ICS2 Audit via cargohook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Cargo-IMP & ICS2 Audit via cargohook": {
+      "main": [
+        [
+          {
+            "node": "Check ICS2 Warning or Exception Milestone",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops on Type B Parse Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check ICS2 Warning or Exception Milestone": {
+      "main": [
+        [
+          {
+            "node": "Alert Cargo Desk in Slack",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log AWB Milestone to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log AWB Milestone to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Cargo Desk in Slack": {
+      "main": [
+        [
+          {
+            "node": "Email Customs Broker Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

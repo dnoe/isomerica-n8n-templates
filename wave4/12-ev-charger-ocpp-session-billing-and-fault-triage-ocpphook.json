@@ -1,0 +1,375 @@
+{
+  "name": "EV Charger OCPP Session Billing & Fault Triage (ocpphook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EV Charger OCPP 1.6-J & 2.0.1 Session Billing & Fault Triage\n\nReceive canonical `ocpphook.event/v1` WebSocket-to-webhook events (`StopTransaction`, `TransactionEvent`, `StatusNotification`) from field EV chargers without hosting an OCPP WebSocket server.\n\n### How it works\n1. **Receive OCPP Webhook:** Listens for HMAC-signed events from `wss://ws.ocpphook.dev` (`Heartbeats` already absorbed at the edge).\n2. **Verify Signature & Extract Energy (`Wh`):** Validates `X-Hook-Signature` format and converts exact integer `energy_wh` into kWh session billing values.\n3. **Route by Action:** Logs completed `StopTransaction` / `TransactionEvent` billing records to Google Sheets (`EV Billing`) by `transaction_id`, escalates `Faulted` `StatusNotification` events to Slack Ops, and replies `200 OK`.\n\n### Setup\n1. Provision up to 2 chargers free on `https://ocpphook.dev` and configure webhooks to point at **Receive ocpphook Charger Webhook**.\n2. Connect **Google Sheets** and **Slack** credentials.\n\n### Customization\n- Add a `POST https://ocpphook.dev/v1/chargers/{cp_id}/call` HTTP Request node to trigger remote charger resets on persistent faults.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-12",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Charger Webhook Verification & Routing\nVerifies `X-Hook-Signature` and switches on OCPP event action (`StopTransaction` vs `Faulted` status).",
+        "height": 100,
+        "width": 700,
+        "color": 7
+      },
+      "id": "note-route-12",
+      "name": "OCPP Verification Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Billing Ledger & Fault Escalation\nRecords integer-Wh charging sessions cleanly and pages Operations on hardware connector faults.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-out-12",
+      "name": "Billing & Faults Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ocpphook-events",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-ocpp-12",
+      "name": "Receive ocpphook Charger Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "ocpphook-events-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  const sig = headers['x-hook-signature'] || headers['x-ocpphook-signature'] || '';\n  const sigOk = /^t=\\d+,v1=[0-9a-f]{64}$/i.test(String(sig).trim());\n  const action = String(body.action || body.event_type || 'Other');\n  const status = String(body.status || '');\n  const energyWh = Number(body.energy_wh ?? 0);\n  let route = 'ack';\n  if (!sigOk) route = 'invalid';\n  else if (action === 'StopTransaction' || (action === 'TransactionEvent' && body.event_phase === 'Ended')) route = 'billing';\n  else if (action === 'StatusNotification' && status === 'Faulted') route = 'fault';\n  return {\n    json: {\n      route,\n      sig_ok: sigOk,\n      cp_id: String(body.cp_id || body.charge_point_id || ''),\n      action,\n      status,\n      error_code: String(body.error_code || ''),\n      transaction_id: String(body.transaction_id || body.event_id || ''),\n      energy_wh: energyWh,\n      energy_kwh: (energyWh / 1000).toFixed(3),\n      timestamp: String(body.timestamp || new Date().toISOString())\n    }\n  };\n});"
+      },
+      "id": "code-ocpp-12",
+      "name": "Normalize OCPP Event & Energy Wh",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "billing",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Session Billing"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "fault",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Charger Fault"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "ack",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Other Valid Event"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "invalid",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Invalid Signature"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "switch-ocpp-12",
+      "name": "Route OCPP Action Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_EV_BILLING_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "EV Sessions",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "transaction_id": "={{ $json.transaction_id }}",
+            "cp_id": "={{ $json.cp_id }}",
+            "energy_wh": "={{ $json.energy_wh }}",
+            "energy_kwh": "={{ $json.energy_kwh }}",
+            "timestamp": "={{ $json.timestamp }}"
+          },
+          "matchingColumns": [
+            "transaction_id"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-ev-12",
+      "name": "Log Charging Session to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1240,
+        -120
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_EV_FIELD_OPS",
+          "mode": "id"
+        },
+        "text": "=EV Charger FAULTED:\n*Charger ID:* {{ $json.cp_id }}\n*Error Code:* {{ $json.error_code }}\n*Time:* {{ $json.timestamp }}",
+        "otherOptions": {}
+      },
+      "id": "slack-fault-12",
+      "name": "Alert Field Ops on Charger Fault",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1240,
+        20
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-12",
+      "name": "Acknowledge OCPP Webhook 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1520,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"invalid signature\"\n}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-12",
+      "name": "Respond 401 Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        180
+      ]
+    }
+  ],
+  "connections": {
+    "Receive ocpphook Charger Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize OCPP Event & Energy Wh",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize OCPP Event & Energy Wh": {
+      "main": [
+        [
+          {
+            "node": "Route OCPP Action Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route OCPP Action Type": {
+      "main": [
+        [
+          {
+            "node": "Log Charging Session to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Field Ops on Charger Fault",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge OCPP Webhook 200",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Charging Session to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge OCPP Webhook 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Field Ops on Charger Fault": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge OCPP Webhook 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

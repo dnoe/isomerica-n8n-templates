@@ -1,0 +1,367 @@
+{
+  "name": "LEDES 1998B Legal e-Billing Pre-Flight Auditor & Rejector (ledeshook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## LEDES 1998B / 98BI Legal e-Billing Pre-Flight Auditor\n\nCatch UTBMS code violations, block-billing errors, and line-item math drift BEFORE submitting legal bills to Thomson Reuters Legal Tracker, CounselLink, TyMetrix 360, or Brightflag.\n\n### How it works\n1. **Watch & Download:** Detects outside-counsel `.txt` / `.dat` LEDES files uploaded to a Google Drive review folder.\n2. **Pre-Flight Audit (`ledeshook.dev`):** Calls `POST https://ledeshook.dev/v1/parse?profile=legaltracker` (`httpBearerAuth`), parsing exact `int64` line totals against UTBMS / portal rules.\n3. **Auto-Reject or Approve:** If portal violations exist, sends a detailed Gmail rejection notice to counsel with line-by-line fixes; clean invoices log to Google Sheets and notify Legal Ops in Slack.\n\n### Setup\n1. Get a free Sandbox key at `https://ledeshook.dev` and configure **ledeshook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Gmail**, **Google Sheets**, and **Slack** credentials.\n\n### Customization\n- Swap `?profile=legaltracker` to `counsellink`, `tymetrix360`, or `brightflag`.\n- Add `&repair=mojibake,pipes` to automatically heal common encoding issues.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-09",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Intake & Portal Pre-Flight Check\nParses LEDES 1998B/98BI/XML in RAM against Legal Tracker rules and branches hard errors to Slack.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-parse-09",
+      "name": "LEDES Audit Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Rejection vs. Approved Ledger Sync\nSends specific line-item violation feedback to outside counsel or logs clean bills for AP payment.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-branch-09",
+      "name": "Audit Outcome Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_LEDES_INBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-09",
+      "name": "Watch Legal Billing Drop Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-dl-09",
+      "name": "Download LEDES Invoice File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://ledeshook.dev/v1/parse?profile=legaltracker",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-ledes-09",
+      "name": "Audit LEDES Pre-Flight via ledeshook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_LEDESHOOK_KEY_ID",
+          "name": "ledeshook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_LEGAL_OPS",
+          "mode": "id"
+        },
+        "text": "=LEDES file unparseable for *{{ $('Watch Legal Billing Drop Folder').item.json.name }}*:\n```{{ $json.error || 'Malformed pipe delimiters or header version.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-09",
+      "name": "Alert Legal Ops on Malformed LEDES",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.issues || $json.errors || []).length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-issues-09",
+      "name": "Check UTBMS & Math Violations",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "outside-counsel-billing@lawfirm.example",
+        "subject": "=Pre-Flight LEDES Corrections Required: {{ $json.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
+        "emailType": "text",
+        "message": "=Your LEDES submission failed automated Legal Tracker pre-flight checks. Please correct these line items and re-upload:\n\n{{ JSON.stringify($json.issues || $json.errors, null, 2) }}",
+        "options": {}
+      },
+      "id": "gmail-reject-09",
+      "name": "Email Pre-Flight Fixes to Law Firm",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1440,
+        -90
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CREDENTIAL_GMAIL_ID",
+          "name": "Gmail Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_LEGAL_BILLS_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Approved LEDES",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "invoice_number": "={{ $json.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
+            "firm_id": "={{ $json.law_firm_id || '' }}",
+            "matter_id": "={{ $json.matter_id || '' }}",
+            "total_minor": "={{ $json.total_minor || 0 }}",
+            "currency": "={{ $json.currency || 'USD' }}",
+            "status": "PREFLIGHT_PASS"
+          },
+          "matchingColumns": [
+            "invoice_number"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-pass-09",
+      "name": "Log Approved Invoice to Legal Ledger",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        70
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_LEGAL_OPS",
+          "mode": "id"
+        },
+        "text": "=Approved LEDES invoice ready for e-billing upload:\n*Invoice:* {{ $json.invoice_number }}\n*Total Minor:* {{ $json.total_minor }} {{ $json.currency }}",
+        "otherOptions": {}
+      },
+      "id": "slack-pass-09",
+      "name": "Notify Legal Ops Ready for Portal",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1700,
+        70
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch Legal Billing Drop Folder": {
+      "main": [
+        [
+          {
+            "node": "Download LEDES Invoice File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download LEDES Invoice File": {
+      "main": [
+        [
+          {
+            "node": "Audit LEDES Pre-Flight via ledeshook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit LEDES Pre-Flight via ledeshook": {
+      "main": [
+        [
+          {
+            "node": "Check UTBMS & Math Violations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Legal Ops on Malformed LEDES",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check UTBMS & Math Violations": {
+      "main": [
+        [
+          {
+            "node": "Email Pre-Flight Fixes to Law Firm",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Approved Invoice to Legal Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Approved Invoice to Legal Ledger": {
+      "main": [
+        [
+          {
+            "node": "Notify Legal Ops Ready for Portal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

@@ -1,0 +1,231 @@
+{
+  "name": "GCS File Upload Content-Hash Deduplicator (SieveHook 0-Byte CRC32C)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## GCS File Upload Content-Hash Deduplicator\n\nStop paying for duplicate ETL runs when partners upload identical files to Google Cloud Storage under different filenames or trigger duplicate callbacks.\n\n### How it works\n1. **Edge Content-Hash Dedupe (`sievehook.dev`):** SieveHook inspects incoming pointer webhooks (`{\"file_url\": \"...\"}`), resolves the referenced GCS object's CRC32C + byte length via **0-byte metadata inspection** (`crc32c_size`, zero egress charges), and drops identical file hashes immediately at the edge.\n2. **Process Unique Uploads Only:** Only genuinely new file contents reach n8n with `X-SieveHook-Content-Hash` and `X-SieveHook-Content-Bytes` headers.\n3. **Log & Acknowledge:** Records unique file hashes in Google Sheets and replies `200 OK`.\n\n### Setup\n1. Run **Track B (One-Time Setup)** with your **SieveHook API Key** (`httpBearerAuth`, Pro/Scale plan required for GCS dedupe).\n2. Update `target_url` in Track B to match **Receive Unique GCS Upload Webhook**.\n3. Connect **Google Sheets** credentials.\n\n### Customization\n- Switch `auth_mode` to `\"sa_impersonation\"` for `gs://bucket/object` URIs without signed URLs, or set `hash_mode` to `\"sha256_stream\"` on Scale for cryptographic streaming hashes up to 128 MiB.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-14",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track A: Unique File Webhook Processor\nTriggered only when GCS object CRC32C/SHA-256 content hash has not been seen inside the dedupe window.",
+        "height": 100,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-track-a-14",
+      "name": "Unique Upload Receiver Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track B: Provision GCS Dedupe Route (One-Time)\nRun manually once to configure a `crc32c_size` pointer-dedupe route on `sievehook.dev`.",
+        "height": 100,
+        "width": 560,
+        "color": 7
+      },
+      "id": "note-track-b-14",
+      "name": "Route Provisioning Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gcs-unique-uploads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-gcs-14",
+      "name": "Receive Unique GCS Upload Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "sievehook-gcs-unique-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  return {\n    json: {\n      file_url: String(body.file_url || ''),\n      content_hash: String(headers['x-sievehook-content-hash'] || headers['x-hook-dedupe-key'] || ''),\n      content_bytes: Number(headers['x-sievehook-content-bytes'] || 0),\n      received_at: new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "code-gcs-14",
+      "name": "Extract GCS Content Hash Headers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GCS_LEDGER_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Unique Uploads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "content_hash": "={{ $json.content_hash }}",
+            "file_url": "={{ $json.file_url }}",
+            "content_bytes": "={{ $json.content_bytes }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "content_hash"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-gcs-14",
+      "name": "Log Unique GCS Object to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        960,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-14",
+      "name": "Acknowledge Unique Upload 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1220,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "manual-gcs-14",
+      "name": "One-Time GCS Setup Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.sievehook.dev/v1/routes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"name\": \"n8n-gcs-content-dedupe\",\n  \"target_url\": \"https://YOUR_N8N_HOST/webhook/gcs-unique-uploads\",\n  \"mode\": \"filter_out\",\n  \"dedupe_window_sec\": 604800,\n  \"forward_dedupe_header\": true,\n  \"gcs_dedupe\": {\n    \"enabled\": true,\n    \"url_jsonpath\": \"$.file_url\",\n    \"auth_mode\": \"signed_url\",\n    \"hash_mode\": \"crc32c_size\",\n    \"on_error\": \"fail_upstream\"\n  }\n}",
+        "options": {}
+      },
+      "id": "http-create-gcs-14",
+      "name": "Create SieveHook GCS Dedupe Route",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        200,
+        380
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SIEVEHOOK_KEY_ID",
+          "name": "SieveHook API Key"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive Unique GCS Upload Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract GCS Content Hash Headers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract GCS Content Hash Headers": {
+      "main": [
+        [
+          {
+            "node": "Log Unique GCS Object to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Unique GCS Object to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Unique Upload 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One-Time GCS Setup Trigger": {
+      "main": [
+        [
+          {
+            "node": "Create SieveHook GCS Dedupe Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

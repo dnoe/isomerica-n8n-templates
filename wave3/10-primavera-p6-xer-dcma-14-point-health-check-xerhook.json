@@ -1,0 +1,340 @@
+{
+  "name": "Primavera P6 XER Schedule DCMA 14-Point Health Check & Log (xerhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Primavera P6 .XER DCMA 14-Point Health Check\n\nAutomatically audit subcontractor Primavera P6 `.xer` and MS Project `.xml` schedule submittals against DCMA 14-Point and USACE/DOT checks without opening heavy desktop P6 clients.\n\n### How it works\n1. **Watch & Download:** Detects new `.xer` / `.xml` project schedules in a Google Drive submittals folder (or connect `@in.xerhook.dev` email webhooks).\n2. **Parse & DCMA Audit (`xerhook.dev`):** Calls `POST https://api.xerhook.dev/v1/parse` (`httpBearerAuth`). Corrupt exports route to Slack.\n3. **Escalate & Log:** Checks whether DCMA 14-Point findings exceed threshold; flags Project Controls in Slack if failing, and records task/float metrics in Google Sheets.\n\n### Setup\n1. Get a free Sandbox key at `https://xerhook.dev` and configure **xerhook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Slack**, and **Google Sheets** credentials.\n\n### Customization\n- Pair two schedules against `POST https://api.xerhook.dev/v1/diff` to automate monthly baseline-vs-update critical path slip reports.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-10",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Schedule Submittal Retrieval & DCMA Audit\nParses P6 `.xer` / `.xml` schedules in volatile RAM and runs deterministic integer float/logic checks.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-parse-10",
+      "name": "XER Parse Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### DCMA Exception Routing & Metrics Archive\nAlerts Project Controls Slack on high-float/dangling-logic violations and logs every submittal to Sheets.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-out-10",
+      "name": "DCMA Reporting Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1140,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_XER_SUBMITTALS_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-10",
+      "name": "Watch Schedule Submittals Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-dl-10",
+      "name": "Download XER Schedule File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.xerhook.dev/v1/parse",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-xer-10",
+      "name": "Run DCMA 14-Point Audit via xerhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_XERHOOK_KEY_ID",
+          "name": "xerhook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_PROJECT_CONTROLS",
+          "mode": "id"
+        },
+        "text": "=Corrupt schedule upload *{{ $('Watch Schedule Submittals Folder').item.json.name }}*:\n```{{ $json.error || 'Verify valid Primavera P6 .xer or MSPDI .xml format.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-10",
+      "name": "Alert Project Controls on Parse Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ ($json.dcma_failures || $json.warnings || []).length > 0 || $json.dcma_passed === false }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-dcma-10",
+      "name": "Check DCMA 14-Point Audit Result",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_PROJECT_CONTROLS",
+          "mode": "id"
+        },
+        "text": "=DCMA 14-Point warnings found in schedule *{{ $('Watch Schedule Submittals Folder').item.json.name }}*:\n*Data Date:* {{ $json.data_date || 'N/A' }}\n*Tasks:* {{ $json.task_count || 0 }}\n*Findings:* {{ JSON.stringify($json.dcma_failures || $json.warnings || []) }}",
+        "otherOptions": {}
+      },
+      "id": "slack-warn-10",
+      "name": "Post DCMA Findings to Project Controls",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        -80
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SCHEDULES_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Schedule Audits",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "file_name": "={{ $('Watch Schedule Submittals Folder').item.json.name }}",
+            "project_id": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.project_id || '' }}",
+            "data_date": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.data_date || '' }}",
+            "task_count": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.task_count || 0 }}",
+            "dcma_passed": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.dcma_passed ?? true }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-xer-10",
+      "name": "Log Schedule Health to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1700,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch Schedule Submittals Folder": {
+      "main": [
+        [
+          {
+            "node": "Download XER Schedule File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download XER Schedule File": {
+      "main": [
+        [
+          {
+            "node": "Run DCMA 14-Point Audit via xerhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run DCMA 14-Point Audit via xerhook": {
+      "main": [
+        [
+          {
+            "node": "Check DCMA 14-Point Audit Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Project Controls on Parse Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check DCMA 14-Point Audit Result": {
+      "main": [
+        [
+          {
+            "node": "Post DCMA Findings to Project Controls",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Schedule Health to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post DCMA Findings to Project Controls": {
+      "main": [
+        [
+          {
+            "node": "Log Schedule Health to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

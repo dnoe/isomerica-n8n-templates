@@ -1,0 +1,302 @@
+{
+  "name": "ZFS Replication Dead-Man's Switch & WAN Failover Escalation (ZpoolZebra)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## ZFS Replication Dead-Man's Switch & Dual-WAN Witness Alerting\n\nEscalate missed OpenZFS snapshot syncs (`syncoid` / TrueNAS SCALE), out-of-band `root zfs hold` alerts, and dual-WAN Starlink / WireGuard BGP ASN failovers from `zpoolzebra.net` to Slack, Email, and an immutable Google Sheets audit log.\n\n### How it works\n1. **Receive Witness / Vault Alert:** Accepts JSON webhook notifications from `zpoolzebra.net` on missed cron heartbeats, BGP ASN flips, or degraded datasets.\n2. **Classify Severity:** Flags `missed_heartbeat`, `degraded`, `wan_failover`, or `hold_error` events as high-severity.\n3. **Escalate & Log:** Pings `#infra-oncall` in Slack and emails the sysadmin team immediately on critical events, logs every event in Google Sheets, and acknowledges `200 OK`.\n\n### Setup\n1. Enable webhook alerts in your `https://zpoolzebra.net` witness/vault settings pointing at **Receive ZpoolZebra Alert Webhook**.\n2. Connect **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Filter out informational WAN recoveries before Slack escalation by updating **Classify Pool & WAN Severity**.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-13",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Witness Event Classification\nParses ZpoolZebra dead-man heartbeat and WireGuard /128 ASN failover payloads.",
+        "height": 100,
+        "width": 520,
+        "color": 7
+      },
+      "id": "note-eval-13",
+      "name": "Severity Classifier Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Incident Escalation & Compliance Log\nAlerts Slack + Email on critical ZFS/WAN issues while logging all witness checks to Sheets.",
+        "height": 100,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-esc-13",
+      "name": "Incident Escalation Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        980,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "zpoolzebra-alerts",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-zz-13",
+      "name": "Receive ZpoolZebra Alert Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "zpoolzebra-alerts-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const body = item.json.body || item.json;\n  const ev = String(body.event || body.type || body.status || 'heartbeat_check').toLowerCase();\n  const critical = ['missed_heartbeat', 'degraded', 'wan_failover', 'hold_error', 'offline'].includes(ev) || body.severity === 'critical';\n  return {\n    json: {\n      critical,\n      event: ev,\n      host: String(body.slug || body.host || body.dataset || 'unknown'),\n      asn: String(body.asn || body.peer_asn || ''),\n      message: String(body.message || body.detail || 'ZpoolZebra state transition'),\n      observed_at: String(body.timestamp || new Date().toISOString())\n    }\n  };\n});"
+      },
+      "id": "code-zz-13",
+      "name": "Classify Pool & WAN Severity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.critical }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-crit-13",
+      "name": "Filter Critical Backup or WAN Faults",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_INFRA_ONCALL",
+          "mode": "id"
+        },
+        "text": "=ZFS Backup / Dual-WAN Witness Alert (*{{ $json.host }}*):\n*Event:* {{ $json.event }}\n*ASN:* {{ $json.asn || 'N/A' }}\n*Details:* {{ $json.message }}",
+        "otherOptions": {}
+      },
+      "id": "slack-zz-13",
+      "name": "Page Infra Team in Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1220,
+        -100
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "infra-oncall@company.example",
+        "subject": "=[CRITICAL] ZpoolZebra Alert: {{ $('Classify Pool & WAN Severity').item.json.host }} ({{ $('Classify Pool & WAN Severity').item.json.event }})",
+        "emailType": "text",
+        "message": "=ZpoolZebra reported a critical ZFS/WAN event:\n\nHost/Dataset: {{ $('Classify Pool & WAN Severity').item.json.host }}\nEvent: {{ $('Classify Pool & WAN Severity').item.json.event }}\nASN: {{ $('Classify Pool & WAN Severity').item.json.asn }}\nDetails: {{ $('Classify Pool & WAN Severity').item.json.message }}\nObserved At: {{ $('Classify Pool & WAN Severity').item.json.observed_at }}",
+        "options": {}
+      },
+      "id": "gmail-zz-13",
+      "name": "Email Backup Incident Summary",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1480,
+        -100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CREDENTIAL_GMAIL_ID",
+          "name": "Gmail Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_ZFS_AUDIT_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Backup Events",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "host": "={{ $('Classify Pool & WAN Severity').item.json.host }}",
+            "event": "={{ $('Classify Pool & WAN Severity').item.json.event }}",
+            "critical": "={{ $('Classify Pool & WAN Severity').item.json.critical }}",
+            "asn": "={{ $('Classify Pool & WAN Severity').item.json.asn }}",
+            "message": "={{ $('Classify Pool & WAN Severity').item.json.message }}",
+            "observed_at": "={{ $('Classify Pool & WAN Severity').item.json.observed_at }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-zz-13",
+      "name": "Log ZFS Event to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1740,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-13",
+      "name": "Acknowledge Alert Webhook 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Receive ZpoolZebra Alert Webhook": {
+      "main": [
+        [
+          {
+            "node": "Classify Pool & WAN Severity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Pool & WAN Severity": {
+      "main": [
+        [
+          {
+            "node": "Filter Critical Backup or WAN Faults",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Critical Backup or WAN Faults": {
+      "main": [
+        [
+          {
+            "node": "Page Infra Team in Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log ZFS Event to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page Infra Team in Slack": {
+      "main": [
+        [
+          {
+            "node": "Email Backup Incident Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Backup Incident Summary": {
+      "main": [
+        [
+          {
+            "node": "Log ZFS Event to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log ZFS Event to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge Alert Webhook 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

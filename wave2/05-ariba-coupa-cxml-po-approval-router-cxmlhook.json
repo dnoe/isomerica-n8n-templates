@@ -1,0 +1,355 @@
+{
+  "name": "Ariba & Coupa cXML Purchase Order Approval Router (cxmlhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Ariba & Coupa cXML Purchase Order Approval Router\n\nConvert raw SAP Ariba, Coupa, Jaggaer, or Oracle `cXML 1.2` OrderRequest XML webhooks directly into deterministic `int64` JSON (`cxmlhook.document/v1`) and route high-value POs for Slack approval.\n\n### How it works\n1. **Receive cXML Webhook:** Accepts XML `POST` requests from procurement portals or `@in.cxmlhook.dev`.\n2. **Parse & Normalize (`cxmlhook.dev`):** Calls `POST https://cxmlhook.dev/v1/parse?profile=ariba` (`httpBearerAuth`). Invalid XML or missing NetworkIds route cleanly to a `422` response + Slack error alert.\n3. **Budget Routing:** Orders `>= 250000` minor units ($2,500) notify Finance Slack for approval before logging to Google Sheets and returning `200 OK`.\n\n### Setup\n1. Provision a free Sandbox key at `https://cxmlhook.dev` and configure **cxmlhook API Key** (`httpBearerAuth`).\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Swap `?profile=ariba` to `coupa`, `jaggaer`, `oracle`, or `oci5`.\n- Chain the webhook destination through `spoolhook.dev` to push/pull POs behind NAT into internal ERPs.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-05",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### cXML Edge Parsing & Error Handling\nNormalizes verbose cXML DTDs into `cxmlhook.document/v1` JSON with exact integer minor units.",
+        "height": 100,
+        "width": 520,
+        "color": 7
+      },
+      "id": "note-parse-05",
+      "name": "cXML Parse Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Spend Approval Threshold & Ledger Sync\nRoutes POs >= $2,500 to Slack approval, logs all valid POs to Sheets, and replies cleanly to the sender.",
+        "height": 100,
+        "width": 720,
+        "color": 7
+      },
+      "id": "note-route-05",
+      "name": "Approval Routing Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        980,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cxml-order-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-cxml-05",
+      "name": "Receive Procurement cXML Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "webhookId": "cxmlhook-po-webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://cxmlhook.dev/v1/parse?profile=ariba",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/xml"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/xml",
+        "body": "={{ typeof $json.body === 'string' ? $json.body : JSON.stringify($json.body || $json) }}",
+        "options": {}
+      },
+      "id": "http-cxml-05",
+      "name": "Parse cXML 1.2 via cxmlhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_CXMLHOOK_KEY_ID",
+          "name": "cxmlhook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_PROCUREMENT_ERRORS",
+          "mode": "id"
+        },
+        "text": "=cXML OrderRequest parsing failed:\n```{{ $json.error || 'Malformed cXML payload or missing profile fields.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-05",
+      "name": "Alert Procurement on Parse Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        980,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"invalid cXML document\"\n}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "resp-err-05",
+      "name": "Respond 422 Invalid cXML",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ Number($json.total_minor || $json.money_total_minor || 0) }}",
+              "rightValue": 250000,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-approval-05",
+      "name": "Check PO Approval Threshold",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        980,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_FINANCE_APPROVALS",
+          "mode": "id"
+        },
+        "text": "=High-value cXML Purchase Order requires approval:\n*Order ID:* {{ $json.order_id || $json.document_id }}\n*Buyer:* {{ $json.buyer_name || $json.from_identity }}\n*Total Minor:* {{ $json.total_minor || $json.money_total_minor }} {{ $json.currency || 'USD' }}",
+        "otherOptions": {}
+      },
+      "id": "slack-approve-05",
+      "name": "Request Finance Approval in Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1240,
+        -100
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_CXML_ORDERS_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "cXML Orders",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "order_id": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.order_id || $('Parse cXML 1.2 via cxmlhook').item.json.document_id }}",
+            "buyer": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.buyer_name || $('Parse cXML 1.2 via cxmlhook').item.json.from_identity }}",
+            "currency": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.currency || 'USD' }}",
+            "total_minor": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.total_minor || $('Parse cXML 1.2 via cxmlhook').item.json.money_total_minor || 0 }}",
+            "needs_approval": "={{ Number($('Parse cXML 1.2 via cxmlhook').item.json.total_minor || 0) >= 250000 }}"
+          },
+          "matchingColumns": [
+            "order_id"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-log-05",
+      "name": "Log cXML Order to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1500,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-05",
+      "name": "Acknowledge cXML Receipt 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Receive Procurement cXML Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse cXML 1.2 via cxmlhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse cXML 1.2 via cxmlhook": {
+      "main": [
+        [
+          {
+            "node": "Check PO Approval Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Procurement on Parse Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Procurement on Parse Error": {
+      "main": [
+        [
+          {
+            "node": "Respond 422 Invalid cXML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check PO Approval Threshold": {
+      "main": [
+        [
+          {
+            "node": "Request Finance Approval in Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log cXML Order to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Finance Approval in Slack": {
+      "main": [
+        [
+          {
+            "node": "Log cXML Order to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log cXML Order to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge cXML Receipt 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

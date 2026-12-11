@@ -1,0 +1,317 @@
+{
+  "name": "UN/EDIFACT ORDERS & INVOIC Parser to Sheets + CONTRL Ack (edifacthook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## UN/EDIFACT ORDERS & INVOIC Parser + CONTRL Ack\n\nParse UN/EDIFACT interchanges (UNA/UNB/UNH) from European suppliers and maritime DCSA carriers into structured domain JSON with automated `CONTRL` acknowledgments.\n\n### How it works\n1. **Watch & Download:** Polls Google Drive for inbound `.edi` EDIFACT files.\n2. **Parse & Generate CONTRL (`edifacthook.dev`):** Calls `POST https://edifacthook.dev/v1/parse?format=domain&ack=contrl&strict=true`. Syntax or UNA separator mismatches route to Slack.\n3. **Archive & Upsert WMS Sheet:** Archives the generated `CONTRL` interchange to Google Drive and logs normalized message line items to Google Sheets.\n\n### Setup\n1. Create a free Sandbox key at `https://edifacthook.dev` and configure **edifacthook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Google Sheets**, and **Slack** credentials.\n\n### Customization\n- Switch `format=domain` to `format=dcsa` for shipping/container DCSA event streams.\n- Forward `.edi` emails to `@in.edifacthook.dev` for zero-disk SMTP intake.",
+        "height": 420,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-overview-07",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### EDIFACT File Retrieval & Strict Parse\nParses UN/EDIFACT interchanges in volatile RAM and routes syntax errors to Slack.",
+        "height": 100,
+        "width": 660,
+        "color": 7
+      },
+      "id": "note-parse-07",
+      "name": "EDIFACT Parse Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### CONTRL Ack & Line-Item Sheet Sync\nArchives the synthesized CONTRL interchange to Drive while appending message rows to Google Sheets.",
+        "height": 100,
+        "width": 620,
+        "color": 7
+      },
+      "id": "note-out-07",
+      "name": "CONTRL & Ledger Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyFiveMinutes"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "YOUR_EDIFACT_INBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "gdrive-watch-07",
+      "name": "Watch EDIFACT Drop Folder",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "gdrive-dl-07",
+      "name": "Download EDIFACT File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        680,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://edifacthook.dev/v1/parse?format=domain&ack=contrl&strict=true",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "http-edifact-07",
+      "name": "Parse EDIFACT & Synthesize CONTRL via edifacthook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_EDIFACTHOOK_KEY_ID",
+          "name": "edifacthook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_EDI_ALERTS",
+          "mode": "id"
+        },
+        "text": "=EDIFACT parse failure for *{{ $('Watch EDIFACT Drop Folder').item.json.name }}*:\n```{{ $json.error || $json.issues || 'Check UNB/UNH/UNT control counts and UNA service string advice.' }}```",
+        "otherOptions": {}
+      },
+      "id": "slack-err-07",
+      "name": "Alert Ops on EDIFACT Syntax Error",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1180,
+        200
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const res = $input.first().json;\nconst lines = res.line_items || res.items || [];\nconst docRef = res.document_number || res.order_number || $('Watch EDIFACT Drop Folder').first().json.name;\nconst msgType = res.message_type || 'ORDERS';\nconst sender = res.sender_id || '';\nif (!lines.length) {\n  return [{ json: { doc_ref: docRef, message_type: msgType, sender, line_no: 1, gtin: 'SUMMARY', qty: 0, currency: res.currency || 'EUR' } }];\n}\nreturn lines.map((line, i) => ({\n  json: {\n    doc_ref: docRef,\n    message_type: msgType,\n    sender,\n    line_no: line.line_number || i + 1,\n    gtin: line.gtin || line.sku || line.item_id || '',\n    qty: line.quantity || line.qty || 0,\n    currency: res.currency || 'EUR'\n  }\n}));"
+      },
+      "id": "code-lines-07",
+      "name": "Flatten EDIFACT Line Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_EDIFACT_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "EDIFACT Orders",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "doc_ref": "={{ $json.doc_ref }}",
+            "message_type": "={{ $json.message_type }}",
+            "sender": "={{ $json.sender }}",
+            "line_no": "={{ $json.line_no }}",
+            "gtin": "={{ $json.gtin }}",
+            "qty": "={{ $json.qty }}",
+            "currency": "={{ $json.currency }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-wms-07",
+      "name": "Log EDIFACT Lines to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        -60
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "createFromText",
+        "content": "={{ $json.ack || $json.contrl || '' }}",
+        "name": "={{ $('Watch EDIFACT Drop Folder').item.json.name }}.contrl.edi",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "YOUR_CONTRL_OUTBOX_FOLDER_ID",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "gdrive-contrl-07",
+      "name": "Save Generated CONTRL Ack to Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1180,
+        80
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "CREDENTIAL_GDRIVE_ID",
+          "name": "Google Drive Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Watch EDIFACT Drop Folder": {
+      "main": [
+        [
+          {
+            "node": "Download EDIFACT File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download EDIFACT File": {
+      "main": [
+        [
+          {
+            "node": "Parse EDIFACT & Synthesize CONTRL via edifacthook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse EDIFACT & Synthesize CONTRL via edifacthook": {
+      "main": [
+        [
+          {
+            "node": "Flatten EDIFACT Line Items",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Save Generated CONTRL Ack to Drive",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops on EDIFACT Syntax Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flatten EDIFACT Line Items": {
+      "main": [
+        [
+          {
+            "node": "Log EDIFACT Lines to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}
