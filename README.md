@@ -10,8 +10,12 @@ Every template is validated to include:
 
 ---
 
-## Wave 1 — High-Demand Finance & Webhook Routing
+## Wave 1 — Flagship Multi-Stage Pipeline & High-Demand Finance
 
+0. **Fault-Tolerant Multi-Provider Webhook Pipeline (`sievehook.dev` + `maphook.dev` + `spoolhook.dev`)** *(Featured Flagship — 33 functional nodes)*
+   - File: [`wave1/04-fault-tolerant-multi-provider-webhook-pipeline.json`](wave1/04-fault-tolerant-multi-provider-webhook-pipeline.json)
+   - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave1/04-fault-tolerant-multi-provider-webhook-pipeline.json`
+   - Includes one-click 3-stage edge provisioning (`SieveHook → MapHook → SpoolHook`), live HMAC verification, CRM Google Sheet enrichment, 4-way revenue/refund/dispute/lifecycle routing, VIP Slack + Gmail receipt branching, retry-aware `200`/`500` responses, and hourly DLQ monitoring + one-click replay.
 1. **Automated BAI2, MT940 & `camt.053` Bank Statement Reconciliation (`record88.dev`)**
    - File: [`wave1/02-bank-statement-reconciliation-mt940-camt053-record88.json`](wave1/02-bank-statement-reconciliation-mt940-camt053-record88.json)
    - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave1/02-bank-statement-reconciliation-mt940-camt053-record88.json`

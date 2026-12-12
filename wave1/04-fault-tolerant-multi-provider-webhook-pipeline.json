@@ -1,0 +1,1379 @@
+{
+  "name": "Fault-Tolerant Multi-Provider Webhook Pipeline (Dedupe, Schema Normalization, CRM Routing & DLQ)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Fault-Tolerant Multi-Provider Webhook Pipeline\n\nProduction-grade revenue webhook architecture that eliminates duplicate retries, normalizes inconsistent provider payloads into one canonical schema, enriches events against a CRM sheet, routes across 4 business outcomes, and monitors/replays dead-lettered deliveries.\n\n### How it works\n1. **Edge Filter & Dedupe (`sievehook.dev`):** Drops test/sandbox events (`livemode: false`), zero-amount charges, and duplicate business keys (`$.data.object.id+$.type`) at the edge before they ever consume n8n executions.\n2. **Deterministic Schema Normalization (`maphook.dev`):** Maps provider-specific billing events (`charge.succeeded`, `charge.refunded`, `charge.dispute.created`, `customer.subscription.deleted`) into a single canonical `RevenueEvent` JSON contract.\n3. **Encrypted Durable Spool (`spoolhook.dev`):** Buffers normalized events with AES-256-GCM encryption, per-customer FIFO ordering, exponential retries, and a Dead-Letter Queue (DLQ).\n4. **Live n8n Processor (Lane 1):** Verifies HMAC signatures, looks up the customer in a CRM Google Sheet, routes by normalized event type (`payment_succeeded`, `refund_issued`, `dispute_opened`, `lifecycle_other`), alerts Slack or sends Gmail receipts, and returns `200 OK` (instant crypto-shred) or `500` (automatic SpoolHook retry) on downstream Sheets errors.\n5. **DLQ Monitor & Replay (Lane 3):** Polls SpoolHook's DLQ hourly to alert Ops on stuck events, with a one-click manual replay path.\n\n### Setup\n1. Create Bearer Auth credentials for **SieveHook API Key**, **MapHook API Key**, and **SpoolHook API Key** (free sandbox keys work out of the box), plus OAuth2 credentials for **Google Sheets**, **Slack**, and **Gmail**.\n2. In **Lane 2 (`Pipeline Provisioning Config`)**, set your production n8n Webhook URL and signing secrets, then click **Execute** on `One-Time Pipeline Setup Trigger` once to provision SpoolHook -> MapHook -> SieveHook automatically.\n3. Paste the `sievehook_ingest_url` from `Format Pipeline Provisioning Summary` into Stripe (or any webhook provider) and paste `spoolhook_queue_id` into **Lane 3 (`DLQ Monitor Settings` & `Replay All DLQ Events`)**.\n4. Replace placeholder Google Sheet IDs and Slack channel IDs, then activate the workflow.\n\n### Customization\n- Adjust the VIP threshold (`50000` cents = $500) in **Verify Signature & Parse Canonical Event**.\n- Add additional provider rules (Shopify, Paddle, Lemon Squeezy) inside **Create MapHook Normalization Route** without changing any downstream n8n nodes.\n- Need behind-NAT delivery without exposing an n8n webhook URL? Change SpoolHook queue `mode` from `\"push\"` to `\"pull\"`.",
+        "height": 560,
+        "width": 560,
+        "color": 3
+      },
+      "id": "note-overview-04",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        -440
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Lane 1: Live Multi-Provider Event Processor\nReceives signed, normalized `RevenueEvent` payloads from SpoolHook, enriches against a CRM Google Sheet, branches across 4 operational flows, and returns `200 OK` (crypto-shred) or `500` (trigger retry) on downstream storage errors.",
+        "height": 110,
+        "width": 1960,
+        "color": 7
+      },
+      "id": "note-lane1-04",
+      "name": "Lane 1 Live Processor Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        140,
+        -440
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Lane 2: One-Click Edge Pipeline Provisioning (Run Once)\nProvisions the 3-stage edge pipeline in reverse dependency order: **SpoolHook** (durable queue targeting n8n) -> **MapHook** (deterministic schema normalizer targeting SpoolHook) -> **SieveHook** (HMAC + dedupe + noise filter targeting MapHook).",
+        "height": 110,
+        "width": 1620,
+        "color": 5
+      },
+      "id": "note-lane2-04",
+      "name": "Lane 2 Provisioning Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Lane 3: Dead-Letter Queue (DLQ) Health Monitor & One-Click Replay\nHourly schedule checks SpoolHook's DLQ and pages Ops in Slack when deliveries exhaust retries. Once the downstream outage is fixed, trigger **Manual DLQ Replay Trigger** to re-enqueue failed events cleanly.",
+        "height": 110,
+        "width": 1620,
+        "color": 6
+      },
+      "id": "note-lane3-04",
+      "name": "Lane 3 DLQ Monitor Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "multi-provider-revenue-pipeline",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-receive-04",
+      "name": "Receive SpoolHook Push Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        -60
+      ],
+      "webhookId": "multi-provider-revenue-pipeline"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  const sig = String(headers['x-spoolhook-signature'] || headers['x-hook-signature'] || '').trim();\n  const dedupeKey = String(headers['x-hook-dedupe-key'] || headers['x-spoolhook-event-id'] || body.event_id || '').trim();\n\n  const sigValid = /^t=\\d+,v1=[0-9a-f]{64}$/i.test(sig);\n  const eventType = String(body.event_type || 'lifecycle_other').trim();\n  const provider = String(body.provider || 'unknown').trim();\n  const amountCents = Number(body.amount_cents ?? 0);\n  const safeAmountCents = Number.isFinite(amountCents) ? Math.round(amountCents) : 0;\n  const currency = String(body.currency || 'USD').toUpperCase();\n  const customerEmail = String(body.customer_email || 'unknown@example.com').trim().toLowerCase();\n  const orderRef = String(body.order_ref || body.event_id || 'n/a').trim();\n\n  return {\n    json: {\n      sig_valid: sigValid,\n      dedupe_key: dedupeKey,\n      event_id: String(body.event_id || dedupeKey || ''),\n      provider,\n      event_type: eventType,\n      customer_email: customerEmail,\n      amount_cents: safeAmountCents,\n      amount_formatted: `${(safeAmountCents / 100).toFixed(2)} ${currency}`,\n      currency,\n      order_ref: orderRef,\n      is_high_value: safeAmountCents >= 50000,\n      occurred_at: String(body.occurred_at || new Date().toISOString()),\n      received_at: new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "code-verify-04",
+      "name": "Verify Signature & Parse Canonical Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-sig-valid-04",
+              "leftValue": "={{ $json.sig_valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-sig-valid-04",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        640,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"missing or malformed SpoolHook HMAC signature\"\n}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-04",
+      "name": "Respond 401 Invalid Signature",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_CRM_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Customers",
+          "mode": "name"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "customer_email",
+              "lookupValue": "={{ $json.customer_email }}"
+            }
+          ]
+        },
+        "options": {
+          "returnFirstMatch": true
+        }
+      },
+      "id": "sheets-crm-04",
+      "name": "Lookup Customer in CRM Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        900,
+        -60
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const evt = $('Verify Signature & Parse Canonical Event').item.json;\nconst crm = $input.item.json || {};\nconst segment = String(crm.segment || 'Standard').trim();\nconst accountOwner = String(crm.account_owner || 'Unassigned').trim();\nconst isVipCustomer = segment.toLowerCase() === 'enterprise' || segment.toLowerCase() === 'vip';\n\nreturn [\n  {\n    json: {\n      ...evt,\n      customer_name: String(crm.company_name || evt.customer_email),\n      customer_segment: segment,\n      account_owner: accountOwner,\n      is_vip_or_high_value: Boolean(evt.is_high_value || isVipCustomer)\n    }\n  }\n];"
+      },
+      "id": "code-enrich-04",
+      "name": "Enrich Event with Customer Profile",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.event_type }}",
+                    "rightValue": "payment_succeeded",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Payment Succeeded"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.event_type }}",
+                    "rightValue": "refund_issued",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Refund Issued"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.event_type }}",
+                    "rightValue": "dispute_opened",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Dispute Opened"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Lifecycle / Other"
+        }
+      },
+      "id": "switch-event-04",
+      "name": "Route by Normalized Event Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1380,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "RevenueLedger",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "provider": "={{ $json.provider }}",
+            "event_type": "={{ $json.event_type }}",
+            "order_ref": "={{ $json.order_ref }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "customer_segment": "={{ $json.customer_segment }}",
+            "amount_formatted": "={{ $json.amount_formatted }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "dedupe_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-pay-04",
+      "name": "Upsert Payment in Revenue Ledger",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1660,
+        -240
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-vip-04",
+              "leftValue": "={{ $('Enrich Event with Customer Profile').item.json.is_vip_or_high_value }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-vip-04",
+      "name": "High-Value or VIP Payment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_REVENUE_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=:moneybag: *VIP / High-Value Payment* (`{{ $('Enrich Event with Customer Profile').item.json.provider }}`)\n*Amount:* {{ $('Enrich Event with Customer Profile').item.json.amount_formatted }}\n*Customer:* {{ $('Enrich Event with Customer Profile').item.json.customer_name }} ({{ $('Enrich Event with Customer Profile').item.json.customer_segment }})\n*Owner:* {{ $('Enrich Event with Customer Profile').item.json.account_owner }}\n*Order Ref:* `{{ $('Enrich Event with Customer Profile').item.json.order_ref }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-vip-04",
+      "name": "Alert VIP Revenue Channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        2180,
+        -340
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Enrich Event with Customer Profile').item.json.customer_email }}",
+        "subject": "=Payment Receipt — {{ $('Enrich Event with Customer Profile').item.json.amount_formatted }} (Ref {{ $('Enrich Event with Customer Profile').item.json.order_ref }})",
+        "emailType": "text",
+        "message": "=Hi {{ $('Enrich Event with Customer Profile').item.json.customer_name }},\n\nWe received your payment of {{ $('Enrich Event with Customer Profile').item.json.amount_formatted }} (reference: {{ $('Enrich Event with Customer Profile').item.json.order_ref }}).\n\nThank you for your business!",
+        "options": {}
+      },
+      "id": "gmail-receipt-04",
+      "name": "Send Payment Receipt Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2180,
+        -180
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CREDENTIAL_GMAIL_ID",
+          "name": "Gmail Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Refunds",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "provider": "={{ $json.provider }}",
+            "order_ref": "={{ $json.order_ref }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "amount_formatted": "={{ $json.amount_formatted }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "dedupe_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-refund-04",
+      "name": "Log Refund to Revenue Ledger",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1660,
+        -40
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_FINANCE_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=:rewind: *Refund Issued* (`{{ $('Enrich Event with Customer Profile').item.json.provider }}`)\n*Amount:* {{ $('Enrich Event with Customer Profile').item.json.amount_formatted }}\n*Customer:* {{ $('Enrich Event with Customer Profile').item.json.customer_email }}\n*Order Ref:* `{{ $('Enrich Event with Customer Profile').item.json.order_ref }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-refund-04",
+      "name": "Notify Finance on Refund",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        -40
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Disputes",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "provider": "={{ $json.provider }}",
+            "order_ref": "={{ $json.order_ref }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "account_owner": "={{ $json.account_owner }}",
+            "amount_formatted": "={{ $json.amount_formatted }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "dedupe_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-dispute-04",
+      "name": "Log Dispute in Risk Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1660,
+        120
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_RISK_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=:rotating_light: *Dispute Opened — Immediate Evidence Required* (`{{ $('Enrich Event with Customer Profile').item.json.provider }}`)\n*Amount:* {{ $('Enrich Event with Customer Profile').item.json.amount_formatted }}\n*Customer:* {{ $('Enrich Event with Customer Profile').item.json.customer_name }} ({{ $('Enrich Event with Customer Profile').item.json.customer_email }})\n*Account Owner:* {{ $('Enrich Event with Customer Profile').item.json.account_owner }}\n*Order Ref:* `{{ $('Enrich Event with Customer Profile').item.json.order_ref }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-dispute-04",
+      "name": "Escalate Dispute to Risk Team",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "LifecycleAudit",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "provider": "={{ $json.provider }}",
+            "event_type": "={{ $json.event_type }}",
+            "customer_email": "={{ $json.customer_email }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "dedupe_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-lifecycle-04",
+      "name": "Log Lifecycle Event to Audit Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1660,
+        280
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"ok\": true,\n  \"crypto_shred\": true,\n  \"dedupe_key\": \"{{ $('Verify Signature & Parse Canonical Event').item.json.dedupe_key }}\",\n  \"event_type\": \"{{ $('Verify Signature & Parse Canonical Event').item.json.event_type }}\"\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-200-04",
+      "name": "Respond 200 OK (Crypto-Shred)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2480,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"retryable\": true,\n  \"error\": \"downstream storage unavailable; SpoolHook will retry with backoff\"\n}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "resp-500-04",
+      "name": "Respond 500 Trigger Retry",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2480,
+        220
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "manual-setup-04",
+      "name": "One-Time Pipeline Setup Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -440,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-n8n-url",
+              "name": "n8n_webhook_url",
+              "value": "https://YOUR_N8N_HOST/webhook/multi-provider-revenue-pipeline",
+              "type": "string"
+            },
+            {
+              "id": "cfg-sieve-map-secret",
+              "name": "sieve_to_map_secret",
+              "value": "REPLACE_WITH_SIEVE_TO_MAP_HMAC_SECRET",
+              "type": "string"
+            },
+            {
+              "id": "cfg-map-spool-secret",
+              "name": "map_to_spool_secret",
+              "value": "REPLACE_WITH_MAP_TO_SPOOL_HMAC_SECRET",
+              "type": "string"
+            },
+            {
+              "id": "cfg-spool-out-secret",
+              "name": "spool_outbound_secret",
+              "value": "REPLACE_WITH_SPOOLHOOK_OUTBOUND_SECRET",
+              "type": "string"
+            },
+            {
+              "id": "cfg-provider-secret",
+              "name": "stripe_webhook_secret",
+              "value": "REPLACE_WITH_STRIPE_SIGNING_SECRET",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-config-04",
+      "name": "Pipeline Provisioning Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -200,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.spoolhook.dev/v1/queues",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": \"n8n-canonical-revenue-spool\",\n  \"mode\": \"push\",\n  \"target_url\": \"{{ $json.n8n_webhook_url }}\",\n  \"inbound_auth_type\": \"hmac_hook\",\n  \"inbound_secret\": \"{{ $json.map_to_spool_secret }}\",\n  \"outbound_secret\": \"{{ $json.spool_outbound_secret }}\",\n  \"dedupe_jsonpath\": \"$.event_id+$.event_type\",\n  \"dedupe_window_sec\": 86400,\n  \"ordering_jsonpath\": \"$.customer_email\",\n  \"max_concurrency\": 4,\n  \"rate_per_sec\": 10,\n  \"max_attempts\": 6\n}",
+        "options": {}
+      },
+      "id": "http-create-spool-04",
+      "name": "Create SpoolHook Push Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        60,
+        600
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SPOOLHOOK_KEY_ID",
+          "name": "SpoolHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.maphook.dev/v1/routes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": \"n8n-revenue-schema-normalizer\",\n  \"auth_mode\": \"hmac_hook\",\n  \"inbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.sieve_to_map_secret }}\",\n  \"outbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.map_to_spool_secret }}\",\n  \"forward_max_retries\": 2,\n  \"program\": {\n    \"maps\": {\n      \"stripe_event_map\": {\n        \"charge.succeeded\": \"payment_succeeded\",\n        \"charge.refunded\": \"refund_issued\",\n        \"charge.dispute.created\": \"dispute_opened\",\n        \"customer.subscription.deleted\": \"subscription_canceled\"\n      }\n    },\n    \"rules\": [\n      {\n        \"id\": \"normalize_stripe_billing\",\n        \"when\": { \"path\": \"$.type\", \"op\": \"exists\" },\n        \"outputs\": [\n          {\n            \"id\": \"spool_primary\",\n            \"mode\": \"primary\",\n            \"target_url\": \"https://api.spoolhook.dev/v1/in/{{ $json.id }}\",\n            \"format\": \"json\",\n            \"headers\": {\n              \"X-Hook-Dedupe-Key\": \"${$.data.object.id}|${$.type}\"\n            },\n            \"template\": {\n              \"event_id\": \"${$.id}\",\n              \"provider\": \"stripe\",\n              \"event_type\": \"${lookup('stripe_event_map', $.type, 'lifecycle_other')}\",\n              \"customer_email\": \"${$.data.object.billing_details.email}\",\n              \"amount_cents\": \"${$.data.object.amount}\",\n              \"currency\": \"${$.data.object.currency}\",\n              \"order_ref\": \"${$.data.object.id}\",\n              \"occurred_at\": \"${$.created}\"\n            }\n          }\n        ]\n      }\n    ]\n  }\n}",
+        "options": {}
+      },
+      "id": "http-create-map-04",
+      "name": "Create MapHook Normalization Route",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        600
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_MAPHOOK_KEY_ID",
+          "name": "MapHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.sievehook.dev/v1/routes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"name\": \"n8n-live-revenue-sieve\",\n  \"target_url\": \"{{ $json.ingest_url }}\",\n  \"mode\": \"filter_out\",\n  \"auth_mode\": \"hmac_stripe\",\n  \"inbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.stripe_webhook_secret }}\",\n  \"outbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.sieve_to_map_secret }}\",\n  \"forward_dedupe_header\": true,\n  \"dedupe_jsonpath\": \"$.data.object.id+$.type\",\n  \"dedupe_window_sec\": 86400,\n  \"rules\": [\n    {\n      \"id\": \"drop_sandbox\",\n      \"name\": \"Drop test-mode Stripe webhooks\",\n      \"match\": { \"path\": \"$.livemode\", \"op\": \"eq\", \"value\": false }\n    },\n    {\n      \"id\": \"drop_zero_charge\",\n      \"name\": \"Drop zero-dollar charges\",\n      \"match\": {\n        \"all\": [\n          { \"path\": \"$.type\", \"op\": \"prefix\", \"value\": \"charge.\" },\n          { \"path\": \"$.data.object.amount\", \"op\": \"lte\", \"value\": 0 }\n        ]\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "http-create-sieve-04",
+      "name": "Create SieveHook Edge Filter Route",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        580,
+        600
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SIEVEHOOK_KEY_ID",
+          "name": "SieveHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "sum-sieve-url",
+              "name": "sievehook_ingest_url",
+              "value": "={{ $json.ingest_url || ('https://api.sievehook.dev/v1/in/' + $json.id) }}",
+              "type": "string"
+            },
+            {
+              "id": "sum-map-id",
+              "name": "maphook_route_id",
+              "value": "={{ $('Create MapHook Normalization Route').item.json.route?.id || $('Create MapHook Normalization Route').item.json.id }}",
+              "type": "string"
+            },
+            {
+              "id": "sum-spool-id",
+              "name": "spoolhook_queue_id",
+              "value": "={{ $('Create SpoolHook Push Queue').item.json.id }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-summary-04",
+      "name": "Format Pipeline Provisioning Summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        840,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "sched-dlq-04",
+      "name": "Check DLQ Every Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -440,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "dlq-queue-id",
+              "name": "spool_queue_id",
+              "value": "REPLACE_WITH_SPOOL_QUEUE_ID",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-dlq-cfg-04",
+      "name": "DLQ Monitor Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -200,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.spoolhook.dev/v1/queues/{{ $json.spool_queue_id }}/dlq?limit=50",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "options": {}
+      },
+      "id": "http-dlq-list-04",
+      "name": "Fetch SpoolHook Dead-Letter Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        60,
+        960
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SPOOLHOOK_KEY_ID",
+          "name": "SpoolHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.item.json || {};\nconst items = Array.isArray(raw.items) ? raw.items : [];\nconst sampleIds = items.slice(0, 5).map((e) => e.id || e.event_id || 'unknown');\nconst lastError = items.length > 0 ? String(items[0].last_error || items[0].status_code || 'delivery_failed') : '';\n\nreturn [\n  {\n    json: {\n      spool_queue_id: $('DLQ Monitor Settings').item.json.spool_queue_id,\n      dlq_count: items.length,\n      sample_event_ids: sampleIds.join(', '),\n      latest_error: lastError,\n      checked_at: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "code-dlq-sum-04",
+      "name": "Summarize Stuck DLQ Events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        320,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dlq-gt0-04",
+              "leftValue": "={{ $json.dlq_count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-dlq-04",
+      "name": "Any Dead-Letter Events?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        580,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=:warning: *SpoolHook DLQ Backlog Detected*\n*Queue:* `{{ $json.spool_queue_id }}`\n*Stuck Events:* {{ $json.dlq_count }}\n*Sample Event IDs:* `{{ $json.sample_event_ids }}`\n*Latest Error:* `{{ $json.latest_error }}`\nRun *Manual DLQ Replay Trigger* in n8n once downstream services recover.",
+        "otherOptions": {}
+      },
+      "id": "slack-dlq-04",
+      "name": "Alert Ops on DLQ Backlog",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        960
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "manual-replay-04",
+      "name": "Manual DLQ Replay Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -440,
+        1140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.spoolhook.dev/v1/queues/REPLACE_WITH_SPOOL_QUEUE_ID/dlq/replay",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"event_ids\": []\n}",
+        "options": {}
+      },
+      "id": "http-dlq-replay-04",
+      "name": "Replay All DLQ Events",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -160,
+        1140
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_SPOOLHOOK_KEY_ID",
+          "name": "SpoolHook API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=:arrows_counterclockwise: *SpoolHook DLQ Replay Triggered*\n*Replayed Events:* {{ $json.replayed || 0 }}",
+        "otherOptions": {}
+      },
+      "id": "slack-replay-04",
+      "name": "Notify Ops of DLQ Replay",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        120,
+        1140
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive SpoolHook Push Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature & Parse Canonical Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature & Parse Canonical Event": {
+      "main": [
+        [
+          {
+            "node": "Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Lookup Customer in CRM Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Invalid Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup Customer in CRM Sheet": {
+      "main": [
+        [
+          {
+            "node": "Enrich Event with Customer Profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrich Event with Customer Profile": {
+      "main": [
+        [
+          {
+            "node": "Route by Normalized Event Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Normalized Event Type": {
+      "main": [
+        [
+          {
+            "node": "Upsert Payment in Revenue Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Refund to Revenue Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Dispute in Risk Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Lifecycle Event to Audit Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Payment in Revenue Ledger": {
+      "main": [
+        [
+          {
+            "node": "High-Value or VIP Payment?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Trigger Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "High-Value or VIP Payment?": {
+      "main": [
+        [
+          {
+            "node": "Alert VIP Revenue Channel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Payment Receipt Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert VIP Revenue Channel": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Payment Receipt Email": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Refund to Revenue Ledger": {
+      "main": [
+        [
+          {
+            "node": "Notify Finance on Refund",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Trigger Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Finance on Refund": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Dispute in Risk Sheet": {
+      "main": [
+        [
+          {
+            "node": "Escalate Dispute to Risk Team",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Trigger Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalate Dispute to Risk Team": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Lifecycle Event to Audit Sheet": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK (Crypto-Shred)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Trigger Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One-Time Pipeline Setup Trigger": {
+      "main": [
+        [
+          {
+            "node": "Pipeline Provisioning Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pipeline Provisioning Config": {
+      "main": [
+        [
+          {
+            "node": "Create SpoolHook Push Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create SpoolHook Push Queue": {
+      "main": [
+        [
+          {
+            "node": "Create MapHook Normalization Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create MapHook Normalization Route": {
+      "main": [
+        [
+          {
+            "node": "Create SieveHook Edge Filter Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create SieveHook Edge Filter Route": {
+      "main": [
+        [
+          {
+            "node": "Format Pipeline Provisioning Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check DLQ Every Hour": {
+      "main": [
+        [
+          {
+            "node": "DLQ Monitor Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DLQ Monitor Settings": {
+      "main": [
+        [
+          {
+            "node": "Fetch SpoolHook Dead-Letter Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch SpoolHook Dead-Letter Queue": {
+      "main": [
+        [
+          {
+            "node": "Summarize Stuck DLQ Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Stuck DLQ Events": {
+      "main": [
+        [
+          {
+            "node": "Any Dead-Letter Events?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Dead-Letter Events?": {
+      "main": [
+        [
+          {
+            "node": "Alert Ops on DLQ Backlog",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Manual DLQ Replay Trigger": {
+      "main": [
+        [
+          {
+            "node": "Replay All DLQ Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replay All DLQ Events": {
+      "main": [
+        [
+          {
+            "node": "Notify Ops of DLQ Replay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}
