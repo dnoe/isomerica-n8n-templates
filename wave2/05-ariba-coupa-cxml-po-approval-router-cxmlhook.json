@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Ariba & Coupa cXML Purchase Order Approval Router\n\nConvert raw SAP Ariba, Coupa, Jaggaer, or Oracle `cXML 1.2` OrderRequest XML webhooks directly into deterministic `int64` JSON (`cxmlhook.document/v1`) and route high-value POs for Slack approval.\n\n### How it works\n1. **Receive cXML Webhook:** Accepts XML `POST` requests from procurement portals or `@in.cxmlhook.dev`.\n2. **Parse & Normalize (`cxmlhook.dev`):** Calls `POST https://cxmlhook.dev/v1/parse?profile=ariba` (`httpBearerAuth`). Invalid XML or missing NetworkIds route cleanly to a `422` response + Slack error alert.\n3. **Budget Routing:** Orders `>= 250000` minor units ($2,500) notify Finance Slack for approval before logging to Google Sheets and returning `200 OK`.\n\n### Setup\n1. Provision a free Sandbox key at `https://cxmlhook.dev` and configure **cxmlhook API Key** (`httpBearerAuth`).\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Swap `?profile=ariba` to `coupa`, `jaggaer`, `oracle`, or `oci5`.\n- Chain the webhook destination through `spoolhook.dev` to push/pull POs behind NAT into internal ERPs.",
+        "content": "## Ariba & Coupa cXML Purchase Order Approval Router\n\nConvert raw SAP Ariba, Coupa, Jaggaer, or Oracle `cXML 1.2` OrderRequest XML webhooks directly into deterministic `int64` JSON (`cxmlhook.document/v1`) and route high-value POs for Slack approval.\n\n### How it works\n1. **Receive cXML Webhook:** Accepts raw XML `POST` requests (`rawBody: true`) from procurement portals or `@in.cxmlhook.dev`.\n2. **Parse & Validate (`cxmlhook.dev`):** Calls `POST https://cxmlhook.dev/v1/parse?profile=ariba` (`httpBearerAuth`) and gates on `$json.valid === true && errors_count === 0`. Malformed XML or buyer-profile errors return a `400` cXML `<Response>` + Slack error alert.\n3. **Budget Routing:** Orders with `$json.order.reported_total_minor >= 250000` ($2,500) notify Finance Slack for approval before logging to Google Sheets and replying with `200 OK` cXML `<Response>`.\n\n### Setup\n1. Provision a free Sandbox key at `https://cxmlhook.dev` and configure **cxmlhook API Key** (`httpBearerAuth`).\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Swap `?profile=ariba` to `coupa`, `jaggaer`, `oracle`, or `oci5`.\n- Chain the webhook destination through `spoolhook.dev` to push/pull POs behind NAT into internal ERPs.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -54,7 +54,9 @@
         "httpMethod": "POST",
         "path": "cxml-order-intake",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {
+          "rawBody": true
+        }
       },
       "id": "wh-cxml-05",
       "name": "Receive Procurement cXML Webhook",
@@ -84,7 +86,7 @@
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/xml",
-        "body": "={{ typeof $json.body === 'string' ? $json.body : JSON.stringify($json.body || $json) }}",
+        "body": "={{ typeof $json.body === 'string' ? $json.body : ($binary?.data?.data ? Buffer.from($binary.data.data, 'base64').toString('utf8') : '') }}",
         "options": {}
       },
       "id": "http-cxml-05",
@@ -111,7 +113,7 @@
           "value": "C_PROCUREMENT_ERRORS",
           "mode": "id"
         },
-        "text": "=cXML OrderRequest parsing failed:\n```{{ $json.error || 'Malformed cXML payload or missing profile fields.' }}```",
+        "text": "=cXML OrderRequest validation failed:\n```{{ $json.error || ($json.diagnostics && $json.diagnostics.length ? $json.diagnostics.map((d) => d.code + ': ' + d.message).join('\\n') : 'Malformed cXML payload or missing profile fields.') }}```",
         "otherOptions": {}
       },
       "id": "slack-err-05",
@@ -131,14 +133,22 @@
     },
     {
       "parameters": {
-        "respondWith": "json",
-        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"invalid cXML document\"\n}",
+        "respondWith": "text",
+        "responseBody": "=<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE cXML SYSTEM \"http://xml.cxml.org/schemas/cXML/1.2.061/cXML.dtd\">\n<cXML payloadID=\"resp-{{ $now.toMillis() }}@cxmlhook.dev\" timestamp=\"{{ $now.toISO() }}\">\n  <Response>\n    <Status code=\"400\" text=\"Bad Request\">Invalid or non-conformant cXML OrderRequest</Status>\n  </Response>\n</cXML>",
         "options": {
-          "responseCode": 422
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/xml; charset=utf-8"
+              }
+            ]
+          }
         }
       },
       "id": "resp-err-05",
-      "name": "Respond 422 Invalid cXML",
+      "name": "Respond 400 Invalid cXML",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
@@ -152,11 +162,51 @@
           "options": {
             "caseSensitive": true,
             "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "leftValue": "={{ Number($json.errors_count ?? 0) }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-valid-05",
+      "name": "Check cXML Profile Validity",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
             "typeValidation": "loose"
           },
           "conditions": [
             {
-              "leftValue": "={{ Number($json.total_minor || $json.money_total_minor || 0) }}",
+              "leftValue": "={{ Number($json.order?.reported_total_minor ?? $json.order?.computed_total_minor ?? 0) }}",
               "rightValue": 250000,
               "operator": {
                 "type": "number",
@@ -173,7 +223,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        980,
+        1020,
         0
       ]
     },
@@ -185,7 +235,7 @@
           "value": "C_FINANCE_APPROVALS",
           "mode": "id"
         },
-        "text": "=High-value cXML Purchase Order requires approval:\n*Order ID:* {{ $json.order_id || $json.document_id }}\n*Buyer:* {{ $json.buyer_name || $json.from_identity }}\n*Total Minor:* {{ $json.total_minor || $json.money_total_minor }} {{ $json.currency || 'USD' }}",
+        "text": "=High-value cXML Purchase Order requires approval:\n*Order ID:* {{ $json.order?.order_id || $json.payload_id }}\n*Buyer:* {{ $json.header?.from_credentials?.[0]?.identity || $json.header?.from?.[0]?.identity || 'Unknown' }}\n*Total Minor:* {{ $json.order?.reported_total_minor ?? $json.order?.computed_total_minor ?? 0 }} {{ $json.order?.currency || 'USD' }}",
         "otherOptions": {}
       },
       "id": "slack-approve-05",
@@ -219,11 +269,11 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "order_id": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.order_id || $('Parse cXML 1.2 via cxmlhook').item.json.document_id }}",
-            "buyer": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.buyer_name || $('Parse cXML 1.2 via cxmlhook').item.json.from_identity }}",
-            "currency": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.currency || 'USD' }}",
-            "total_minor": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.total_minor || $('Parse cXML 1.2 via cxmlhook').item.json.money_total_minor || 0 }}",
-            "needs_approval": "={{ Number($('Parse cXML 1.2 via cxmlhook').item.json.total_minor || 0) >= 250000 }}"
+            "order_id": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.order?.order_id || $('Parse cXML 1.2 via cxmlhook').item.json.payload_id }}",
+            "buyer": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.header?.from_credentials?.[0]?.identity || $('Parse cXML 1.2 via cxmlhook').item.json.header?.from?.[0]?.identity || 'Unknown' }}",
+            "currency": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.order?.currency || 'USD' }}",
+            "total_minor": "={{ $('Parse cXML 1.2 via cxmlhook').item.json.order?.reported_total_minor ?? $('Parse cXML 1.2 via cxmlhook').item.json.order?.computed_total_minor ?? 0 }}",
+            "needs_approval": "={{ Number($('Parse cXML 1.2 via cxmlhook').item.json.order?.reported_total_minor ?? $('Parse cXML 1.2 via cxmlhook').item.json.order?.computed_total_minor ?? 0) >= 250000 }}"
           },
           "matchingColumns": [
             "order_id"
@@ -248,10 +298,18 @@
     },
     {
       "parameters": {
-        "respondWith": "json",
-        "responseBody": "{\n  \"ok\": true\n}",
+        "respondWith": "text",
+        "responseBody": "=<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE cXML SYSTEM \"http://xml.cxml.org/schemas/cXML/1.2.061/cXML.dtd\">\n<cXML payloadID=\"resp-{{ $now.toMillis() }}@cxmlhook.dev\" timestamp=\"{{ $now.toISO() }}\">\n  <Response>\n    <Status code=\"200\" text=\"OK\"/>\n  </Response>\n</cXML>",
         "options": {
-          "responseCode": 200
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/xml; charset=utf-8"
+              }
+            ]
+          }
         }
       },
       "id": "resp-ok-05",
@@ -280,6 +338,24 @@
       "main": [
         [
           {
+            "node": "Check cXML Profile Validity",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Procurement on Parse Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check cXML Profile Validity": {
+      "main": [
+        [
+          {
             "node": "Check PO Approval Threshold",
             "type": "main",
             "index": 0
@@ -298,7 +374,7 @@
       "main": [
         [
           {
-            "node": "Respond 422 Invalid cXML",
+            "node": "Respond 400 Invalid cXML",
             "type": "main",
             "index": 0
           }
