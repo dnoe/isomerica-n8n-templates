@@ -144,7 +144,7 @@
           "value": "C_EDI_ALERTS",
           "mode": "id"
         },
-        "text": "=X12 strict validation failed for *{{ $('Watch X12 Inbox Folder').item.json.name }}*:\n```{{ $json.error || $json.issues || 'Check ISA/GS/ST control numbers and segment syntax.' }}```",
+        "text": "=X12 strict validation failed for *{{ $('Watch X12 Inbox Folder').item.json.name }}*:\n```{{ JSON.stringify({ error_code: $json.error_code, error: $json.error, envelope_issues: $json.envelope_issues, transaction_set_issues: ($json.transaction_sets || []).flatMap(ts => ts.issues || []) }, null, 2) }}```",
         "otherOptions": {}
       },
       "id": "slack-err-04",
@@ -164,7 +164,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json;\nconst lines = res.line_items || res.items || (res.document && res.document.items) || [];\nconst poNumber = res.po_number || (res.document && res.document.po_number) || $('Watch X12 Inbox Folder').first().json.name;\nconst buyer = res.buyer_name || res.sender_isa_id || '';\nif (!lines.length) {\n  return [{ json: { po_number: poNumber, buyer, line_no: 1, sku: 'SUMMARY', qty: 0, unit_price: res.total_amount || '0.00', currency: res.currency || 'USD' } }];\n}\nreturn lines.map((line, i) => ({\n  json: {\n    po_number: poNumber,\n    buyer,\n    line_no: line.line_number || i + 1,\n    sku: line.sku || line.product_id || '',\n    qty: line.quantity || line.qty || 0,\n    unit_price: line.unit_price || line.price || '0.00',\n    currency: res.currency || 'USD'\n  }\n}));"
+        "jsCode": "const res = $input.first().json;\nconst senderId = (res.interchange && res.interchange.sender_id) || '';\nconst fileName = $('Watch X12 Inbox Folder').first().json.name;\nconst sets = Array.isArray(res.transaction_sets) ? res.transaction_sets : [];\nconst rows = [];\nfor (const ts of sets) {\n  const doc = ts.document || {};\n  const poNumber = doc.po_number || fileName;\n  const parties = Array.isArray(doc.parties) ? doc.parties : [];\n  const byParty = parties.find(p => p.qualifier === 'BY');\n  const buyer = (byParty && byParty.name) || senderId;\n  const currency = doc.currency || res.currency || 'USD';\n  const lines = Array.isArray(doc.lines) ? doc.lines : [];\n  for (let i = 0; i < lines.length; i++) {\n    const line = lines[i];\n    rows.push({\n      json: {\n        po_number: poNumber,\n        buyer,\n        line_no: line.line_id || String(i + 1),\n        sku: line.vendor_sku || line.buyer_sku || line.upc || '',\n        qty: line.quantity || 0,\n        unit_price: line.unit_price || '0.00',\n        currency\n      }\n    });\n  }\n}\nif (!rows.length) {\n  return [{ json: { po_number: fileName, buyer: senderId, line_no: '1', sku: 'SUMMARY', qty: 0, unit_price: '0.00', currency: 'USD' } }];\n}\nreturn rows;"
       },
       "id": "code-lines-04",
       "name": "Extract Normalized X12 Line Items",
