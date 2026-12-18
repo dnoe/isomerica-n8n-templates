@@ -164,7 +164,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const res = $input.first().json;\nconst lines = res.line_items || res.items || [];\nconst docRef = res.document_number || res.order_number || $('Watch EDIFACT Drop Folder').first().json.name;\nconst msgType = res.message_type || 'ORDERS';\nconst sender = res.sender_id || '';\nif (!lines.length) {\n  return [{ json: { doc_ref: docRef, message_type: msgType, sender, line_no: 1, gtin: 'SUMMARY', qty: 0, currency: res.currency || 'EUR' } }];\n}\nreturn lines.map((line, i) => ({\n  json: {\n    doc_ref: docRef,\n    message_type: msgType,\n    sender,\n    line_no: line.line_number || i + 1,\n    gtin: line.gtin || line.sku || line.item_id || '',\n    qty: line.quantity || line.qty || 0,\n    currency: res.currency || 'EUR'\n  }\n}));"
+        "jsCode": "const res = $input.first().json;\nconst fallbackName = $('Watch EDIFACT Drop Folder').first().json.name;\nconst sender = res.interchange?.sender_id || '';\nconst msgs = Array.isArray(res.messages) ? res.messages : [];\nconst rows = [];\nfor (const m of msgs) {\n  const dom = m.domain || {};\n  const docRef = dom.document_number || fallbackName;\n  const msgType = m.msg_type || 'ORDERS';\n  const currency = dom.currency || 'EUR';\n  const lines = Array.isArray(dom.lines) ? dom.lines : [];\n  if (!lines.length) {\n    rows.push({ json: { doc_ref: docRef, message_type: msgType, sender, line_no: 1, gtin: 'SUMMARY', qty: 0, unit_price: '', currency } });\n    continue;\n  }\n  lines.forEach((line, i) => {\n    rows.push({\n      json: {\n        doc_ref: docRef,\n        message_type: msgType,\n        sender,\n        line_no: line.line_num || i + 1,\n        gtin: line.gtin || line.buyer_part || line.supplier_part || line.supplier_id || '',\n        qty: line.quantity?.value ?? 0,\n        unit_price: line.unit_price?.amount ?? line.unit_price ?? '',\n        currency\n      }\n    });\n  });\n}\nif (!rows.length) {\n  return [{ json: { doc_ref: fallbackName, message_type: 'ORDERS', sender, line_no: 1, gtin: 'SUMMARY', qty: 0, unit_price: '', currency: 'EUR' } }];\n}\nreturn rows;"
       },
       "id": "code-lines-07",
       "name": "Flatten EDIFACT Line Items",
@@ -220,7 +220,7 @@
     {
       "parameters": {
         "operation": "createFromText",
-        "content": "={{ $json.ack || $json.contrl || '' }}",
+        "content": "={{ $('Parse EDIFACT & Synthesize CONTRL via edifacthook').item.json.ack_edifact || '' }}",
         "name": "={{ $('Watch EDIFACT Drop Folder').item.json.name }}.contrl.edi",
         "driveId": {
           "__rl": true,
