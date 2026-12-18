@@ -172,7 +172,7 @@
           },
           "conditions": [
             {
-              "leftValue": "={{ ($json.dcma_failures || $json.warnings || []).length > 0 || $json.dcma_passed === false }}",
+              "leftValue": "={{ $json.valid === false || Boolean($json.dcma && $json.dcma.passed_checks < $json.dcma.applicable_checks) || ($json.dcma?.metrics || []).some(m => m.applicable && !m.pass) }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -201,7 +201,7 @@
           "value": "C_PROJECT_CONTROLS",
           "mode": "id"
         },
-        "text": "=DCMA 14-Point warnings found in schedule *{{ $('Watch Schedule Submittals Folder').item.json.name }}*:\n*Data Date:* {{ $json.data_date || 'N/A' }}\n*Tasks:* {{ $json.task_count || 0 }}\n*Findings:* {{ JSON.stringify($json.dcma_failures || $json.warnings || []) }}",
+        "text": "=DCMA 14-Point warnings found in schedule *{{ $('Watch Schedule Submittals Folder').item.json.name }}*:\n*Project:* {{ $json.projects?.[0]?.short_name || $json.projects?.[0]?.proj_id || 'N/A' }} | *Grade:* {{ $json.dcma?.grade || 'N/A' }} ({{ $json.dcma?.passed_checks ?? 0 }}/{{ $json.dcma?.applicable_checks ?? 0 }})\n*Data Date:* {{ $json.dcma?.data_date || $json.projects?.[0]?.last_recalc_date || 'N/A' }}\n*Tasks:* {{ $json.dcma?.total_activities ?? ($json.tasks || []).length }}\n*Failing Metrics:* {{ JSON.stringify(($json.dcma?.metrics || []).filter(m => m.applicable && !m.pass).map(m => ({ id: m.id, name: m.name, actual: m.actual, target: m.target, summary: m.summary }))) }}\n*Diagnostics:* {{ JSON.stringify($json.diagnostics || []) }}",
         "otherOptions": {}
       },
       "id": "slack-warn-10",
@@ -236,10 +236,11 @@
           "mappingMode": "defineBelow",
           "value": {
             "file_name": "={{ $('Watch Schedule Submittals Folder').item.json.name }}",
-            "project_id": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.project_id || '' }}",
-            "data_date": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.data_date || '' }}",
-            "task_count": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.task_count || 0 }}",
-            "dcma_passed": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.dcma_passed ?? true }}"
+            "project_id": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.projects?.[0]?.short_name || $('Run DCMA 14-Point Audit via xerhook').item.json.projects?.[0]?.proj_id || '' }}",
+            "data_date": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.dcma?.data_date || $('Run DCMA 14-Point Audit via xerhook').item.json.projects?.[0]?.last_recalc_date || '' }}",
+            "task_count": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.dcma?.total_activities ?? ($('Run DCMA 14-Point Audit via xerhook').item.json.tasks || []).length }}",
+            "dcma_grade": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.dcma?.grade || '' }}",
+            "dcma_passed": "={{ $('Run DCMA 14-Point Audit via xerhook').item.json.valid !== false && Boolean($('Run DCMA 14-Point Audit via xerhook').item.json.dcma && $('Run DCMA 14-Point Audit via xerhook').item.json.dcma.passed_checks === $('Run DCMA 14-Point Audit via xerhook').item.json.dcma.applicable_checks) }}"
           }
         },
         "options": {}
