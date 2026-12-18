@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Air Cargo FWB/FSU Milestone Tracker & ICS2 Compliance\n\nConvert IATA Cargo-IMP messages (FWB, FHL, FSU, FFM) into structured JSON with EU ICS2 pre-flight audit checks and instant operations alerting.\n\n### How it works\n1. **Watch & Download:** Detects incoming `.imp` / `.txt` Cargo-IMP telex files uploaded to Google Drive (or connect a webhook from `@in.cargohook.dev`).\n2. **Parse & ICS2 Audit (`cargohook.dev`):** Calls `POST https://cargohook.dev/v1/parse` (`httpBearerAuth`). Malformed Type B or AWB Mod-7 checksum errors route to Slack.\n3. **Alert & Log:** If EU ICS2 warnings or delay/exception milestones (`DIS`, `NFD`) are detected, notifies Ops Slack + Gmail before logging all milestones into Google Sheets.\n\n### Setup\n1. Get a free `250 units/mo` Sandbox key via `https://cargohook.dev` and configure **cargohook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Call `POST https://cargohook.dev/v1/convert?to=onerecord` to emit IATA ONE Record JSON-LD instead.",
+        "content": "## Air Cargo FWB/FSU Milestone Tracker & ICS2 Compliance\n\nConvert IATA Cargo-IMP messages (FWB, FHL, FSU, FFM) into structured JSON with EU ICS2 pre-flight audit checks and instant operations alerting.\n\n### How it works\n1. **Watch & Download:** Detects incoming `.imp` / `.txt` Cargo-IMP telex files uploaded to Google Drive (or connect a webhook from `@in.cargohook.dev`).\n2. **Parse & ICS2 Audit (`cargohook.dev`):** Calls `POST https://cargohook.dev/v1/parse?audit=ics2` (`httpBearerAuth`). Malformed Type B or AWB Mod-7 checksum errors route to Slack.\n3. **Alert & Log:** If EU ICS2 warnings or delay/exception milestones (`DIS`, `NFD`, `AWD`) are detected, notifies Ops Slack + Gmail before logging all milestones into Google Sheets.\n\n### Setup\n1. Get a free `250 units/mo` Sandbox key via `https://cargohook.dev` and configure **cargohook API Key** (`httpBearerAuth`).\n2. Connect **Google Drive**, **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Call `POST https://cargohook.dev/v1/convert?to=onerecord` to emit IATA ONE Record JSON-LD instead.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -112,7 +112,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "https://cargohook.dev/v1/parse",
+        "url": "https://cargohook.dev/v1/parse?audit=ics2",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpBearerAuth",
         "sendBody": true,
@@ -172,7 +172,7 @@
           },
           "conditions": [
             {
-              "leftValue": "={{ ($json.ics2_warnings || []).length > 0 || ['DIS','NFD','AWD'].includes(String($json.milestone_code || $json.status_code || '').toUpperCase()) }}",
+              "leftValue": "={{ $json.ics2_audit?.ready === false || $json.compliance_audit?.ready === false || ($json.fsu?.events || []).some((e) => ['DIS','NFD','AWD'].includes(String(e?.status_code || '').toUpperCase())) }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -201,7 +201,7 @@
           "value": "C_AIR_CARGO_OPS",
           "mode": "id"
         },
-        "text": "=Air Cargo exception / EU ICS2 alert for AWB *{{ $json.awb || $json.mawb || $('Watch Cargo-IMP Drop Folder').item.json.name }}*:\n*Milestone:* {{ $json.milestone_code || $json.message_type }}\n*ICS2 Findings:* {{ JSON.stringify($json.ics2_warnings || []) }}",
+        "text": "=Air Cargo exception / EU ICS2 alert for AWB *{{ $json.awb?.formatted || $('Watch Cargo-IMP Drop Folder').item.json.name }}*:\n*Milestone:* {{ $json.fsu?.events?.[0]?.status_code || $json.message_type }}\n*ICS2 Findings:* {{ JSON.stringify($json.compliance_audit?.errors || $json.ics2_audit?.diagnostics || []) }}",
         "otherOptions": {}
       },
       "id": "slack-warn-08",
@@ -222,9 +222,9 @@
     {
       "parameters": {
         "sendTo": "customs-ops@company.example",
-        "subject": "=ICS2 / Cargo Exception Alert: AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || $('Watch Cargo-IMP Drop Folder').item.json.name }}",
+        "subject": "=ICS2 / Cargo Exception Alert: AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb?.formatted || $('Watch Cargo-IMP Drop Folder').item.json.name }}",
         "emailType": "text",
-        "message": "=Review AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || '' }} milestone/ICS2 diagnostics immediately:\n\n{{ JSON.stringify($('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json, null, 2) }}",
+        "message": "=Review AWB {{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb?.formatted || '' }} milestone/ICS2 diagnostics immediately:\n\n{{ JSON.stringify($('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json, null, 2) }}",
         "options": {}
       },
       "id": "gmail-alert-08",
@@ -258,11 +258,11 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "awb": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb || $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.mawb || '' }}",
+            "awb": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.awb?.formatted || '' }}",
             "message_type": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.message_type || '' }}",
-            "origin": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.origin || '' }}",
-            "destination": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.destination || '' }}",
-            "milestone": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.milestone_code || '' }}",
+            "origin": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.fwb?.origin || $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.fsu?.origin || '' }}",
+            "destination": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.fwb?.destination || $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.fsu?.destination || '' }}",
+            "milestone": "={{ $('Parse Cargo-IMP & ICS2 Audit via cargohook').item.json.fsu?.events?.[0]?.status_code || '' }}",
             "file_name": "={{ $('Watch Cargo-IMP Drop Folder').item.json.name }}"
           }
         },
