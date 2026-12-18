@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## AS2 Trading Partner Document Intake & MDN Audit Trail\n\nConnect RFC 4130 AS2 transmissions from Walmart, Amazon Vendor Central, or healthcare DSCSA EPCIS partners straight into n8n\u2014without running Java/MFT servers or managing AWS Transfer Family endpoints.\n\n### How it works\n1. **Receive `as2hook.dev` Webhook:** Receives signed JSON notifications after `as2hook` completes PKCS#7 decryption, MIC verification, and signed MDN generation.\n2. **Verify Signature & Extract AS2 Metadata:** Inspects `X-Hook-Signature`, `as2_from`, `as2_to`, `message_id`, `mic`, and `mdn_status`.\n3. **Route by MDN Status:** Logs verified exchanges idempotently to Google Sheets (`AS2 Audit Ledger`) by `message_id`, alerts Slack on any MDN/MIC failure, and acknowledges `200 OK`.\n\n### Setup\n1. Provision your AS2 partner certificate/endpoint on `https://as2hook.dev` and point webhooks at **Receive as2hook Intake Webhook**.\n2. Connect **Google Sheets** and **Slack** credentials.\n\n### Customization\n- Route `body.payload` containing raw X12 EDI through `x12hook.dev` or `spoolhook.dev` for behind-NAT ERP ingestion.\n\n**Security:** Set `AS2HOOK_WEBHOOK_SECRET` (verifies `X-AS2Hook-Signature`) and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n. Invalid signatures return HTTP 401 before alerting Slack.",
+        "content": "## AS2 Trading Partner Document Intake & MDN Audit Trail\n\nConnect RFC 4130 AS2 transmissions from Walmart, Amazon Vendor Central, or healthcare DSCSA EPCIS partners straight into n8n\u2014without running Java/MFT servers or managing AWS Transfer Family endpoints.\n\n### How it works\n1. **Receive `as2hook.dev` Webhook:** Receives signed JSON notifications (`as2.message.received` or `as2.mdn.received`) after `as2hook` completes PKCS#7 decryption, MIC verification, and signed MDN generation.\n2. **Verify Signature & Extract AS2 Metadata:** Inspects `X-AS2Hook-Signature`, `disposition`, `signature_verified`, `mic_matched`, `as2_from`, `as2_to`, `original_message_id` / `message_id`, `mic` / `received_mic`, and `payload_type`.\n3. **Route by MDN Status:** Logs verified exchanges idempotently to Google Sheets (`AS2 Audit Ledger`), alerts Slack on negative MDN disposition / MIC / signature failures and returns `200 OK` so `as2hook` does not retry-storm the alert.\n\n### Setup\n1. Provision your AS2 partner certificate/endpoint on `https://as2hook.dev` and point webhooks at **Receive as2hook Intake Webhook**.\n2. Connect **Google Sheets** and **Slack** credentials.\n\n### Customization\n- Route `body.payload_b64` (or fetch `body.payload_download_url` for >512 KiB payloads) containing raw X12 EDI through `x12hook.dev` or `spoolhook.dev` for behind-NAT ERP ingestion.\n\n**Security:** Set `AS2HOOK_WEBHOOK_SECRET` (verifies `X-AS2Hook-Signature`) and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n. Invalid signatures return HTTP 401 before alerting Slack.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -19,7 +19,7 @@
     },
     {
       "parameters": {
-        "content": "### Webhook Verification & MDN Integrity Check\nChecks `x-hook-signature` header format and inspects `mdn_status` before writing audit records.",
+        "content": "### Webhook Verification & MDN Integrity Check\nVerifies `x-as2hook-signature` HMAC and inspects `disposition`, `signature_verified`, and `mic_matched` before writing audit records.",
         "height": 100,
         "width": 700,
         "color": 7
@@ -70,7 +70,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('AS2HOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-as2hook-signature'] || headers['x-hook-signature'] || '';\n  const rawBuf = await readRawBody(this, item, i);\n  const sigOk = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n  const mdnStatus = String(body.mdn_status || 'processed').toLowerCase();\n  const verified = sigOk && mdnStatus !== 'failed' && mdnStatus !== 'error';\n  out.push({\n    json: {\n      verified,\n      sig_ok: sigOk,\n      message_id: String(body.message_id || ''),\n      as2_from: String(body.as2_from || ''),\n      as2_to: String(body.as2_to || ''),\n      mic: String(body.mic || ''),\n      mdn_status: mdnStatus,\n      document_type: String(body.document_type || body.content_type || 'application/edi-x12'),\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
+        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('AS2HOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-as2hook-signature'] || headers['x-hook-signature'] || '';\n  const event = String(headers['x-as2hook-event'] || body.event || 'as2.message.received').toLowerCase();\n  const rawBuf = await readRawBody(this, item, i);\n  const sigOk = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n  const disposition = String(body.disposition || '').trim();\n  const dispLower = disposition.toLowerCase();\n  const dispOk = dispLower.includes('processed') && !dispLower.includes('error') && !dispLower.includes('failed') && !dispLower.includes('warning');\n  const sigVerified = body.signature_verified !== false;\n  const micOk = event === 'as2.mdn.received' ? (body.mic_matched !== false) : true;\n  const verified = sigOk && dispOk && sigVerified && micOk;\n  const payloadType = String(body.payload_type || body.content_type || 'application/edi-x12');\n  out.push({\n    json: {\n      verified,\n      sig_ok: sigOk,\n      event,\n      message_id: String(body.original_message_id || body.message_id || ''),\n      as2_from: String(body.as2_from || ''),\n      as2_to: String(body.as2_to || ''),\n      mic: String(body.mic || body.received_mic || ''),\n      disposition,\n      signature_verified: sigVerified,\n      mic_matched: micOk,\n      payload_type: payloadType,\n      payload_b64: String(body.payload_b64 || ''),\n      payload_download_url: String(body.payload_download_url || ''),\n      mdn_status: disposition || 'unknown',\n      document_type: payloadType,\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
       },
       "id": "code-as2-06",
       "name": "Normalize AS2 Headers & MDN Status",
@@ -182,7 +182,7 @@
           "value": "C_EDI_ALERTS",
           "mode": "id"
         },
-        "text": "=AS2 MDN or webhook signature failure:\n*From:* {{ $json.as2_from }}\n*Message ID:* {{ $json.message_id }}\n*MDN Status:* {{ $json.mdn_status }}\n*Sig Valid:* {{ $json.sig_ok }}",
+        "text": "=AS2 MDN or integrity failure:\n*Event:* {{ $json.event }}\n*From:* {{ $json.as2_from }}\n*Message ID:* {{ $json.message_id }}\n*Disposition:* {{ $json.disposition }}\n*Signature Verified:* {{ $json.signature_verified }}\n*MIC Matched:* {{ $json.mic_matched }}",
         "otherOptions": {}
       },
       "id": "slack-fail-06",
@@ -210,6 +210,23 @@
       },
       "id": "resp-fail-06",
       "name": "Respond 401 Verification Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1480,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true,\n  \"alerted\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-alerted-06",
+      "name": "Respond 200 Failure Alerted",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
@@ -307,7 +324,7 @@
       "main": [
         [
           {
-            "node": "Respond 401 Verification Error",
+            "node": "Respond 200 Failure Alerted",
             "type": "main",
             "index": 0
           }

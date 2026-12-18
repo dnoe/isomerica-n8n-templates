@@ -74,7 +74,7 @@ const tsTemplates = [
     code: 'code-as2-06',
     envVar: 'AS2HOOK_WEBHOOK_SECRET',
     sigHeader: 'x-as2hook-signature',
-    payload: { message_id: 'm1', mdn_status: 'processed' },
+    payload: { event: 'as2.message.received', message_id: 'm1', disposition: 'automatic-action/MDN-sent-automatically; processed', signature_verified: true, payload_type: 'application/edi-x12' },
     okCheck: (res) => res[0].json.sig_ok === true && res[0].json.verified === true,
     badCheck: (res) => res[0].json.sig_ok === false && res[0].json.verified === false,
   },
@@ -173,10 +173,45 @@ for (const tc of tsTemplates) {
   assert.equal(getNode(d, 'wh-cxml-05').parameters.authentication, 'headerAuth');
 }
 
-// wave2/06 false HMAC branch skips Slack and goes straight to 401
+// wave2/06 false HMAC branch skips Slack and goes straight to 401; MDN failure alerts Slack then returns 200
 {
   const d = loadTemplate('wave2/06-as2-trading-partner-intake-and-mdn-audit-as2hook.json');
   assert.equal(d.connections['Verify Webhook HMAC Signature'].main[1][0].node, 'Respond 401 Verification Error');
+  assert.equal(d.connections['Alert EDI Team on AS2 Failure'].main[0][0].node, 'Respond 200 Failure Alerted');
+  assert.equal(getNode(d, 'resp-alerted-06').parameters.options?.responseCode, 200);
+  const js = getNode(d, 'code-as2-06').parameters.jsCode;
+  assert.ok(!js.includes('body.mdn_status'), 'wave2/06 must not inspect non-existent body.mdn_status');
+
+  const env = { AS2HOOK_WEBHOOK_SECRET: secret };
+  for (const tc of [
+    {
+      name: 'negative disposition',
+      headers: { 'x-as2hook-event': 'as2.message.received' },
+      body: { message_id: 'm-err', disposition: 'processed/Error: authentication-failed', signature_verified: false, payload_type: 'application/edi-x12' },
+      wantVerified: false,
+    },
+    {
+      name: 'async mdn mic mismatch',
+      headers: { 'x-as2hook-event': 'as2.mdn.received' },
+      body: { original_message_id: 'm-orig', received_mic: 'AAA=, sha-256', mic_matched: false, signature_verified: true, disposition: 'processed' },
+      wantVerified: false,
+    },
+    {
+      name: 'async mdn verified',
+      headers: { 'x-as2hook-event': 'as2.mdn.received' },
+      body: { original_message_id: 'm-ok', received_mic: 'AAA=, sha-256', mic_matched: true, signature_verified: true, disposition: 'automatic-action/MDN-sent-automatically; processed' },
+      wantVerified: true,
+    },
+  ]) {
+    const rawBuf = Buffer.from(JSON.stringify(tc.body), 'utf8');
+    const item = {
+      json: { headers: { ...tc.headers, 'x-as2hook-signature': signTS(secret, rawBuf, nowSec) }, body: tc.body },
+      binary: { data: { data: rawBuf.toString('base64') } },
+    };
+    const res = await runCode(js, [item], env);
+    assert.equal(res[0].json.sig_ok, true, `${tc.name} sig_ok`);
+    assert.equal(res[0].json.verified, tc.wantVerified, `${tc.name} verified`);
+  }
 }
 
 // NIT-1010 wave4/14 uses uri_jsonpath + allowed_buckets
