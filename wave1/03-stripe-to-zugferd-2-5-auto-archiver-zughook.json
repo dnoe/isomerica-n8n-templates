@@ -45,7 +45,7 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        1200,
+        1660,
         -140
       ]
     },
@@ -89,7 +89,7 @@
               }
             },
             {
-              "leftValue": "={{ ['AT','BE','BG','CY','CZ','DE','DK','EE','ES','FI','FR','GR','HR','HU','IE','IT','LT','LU','LV','MT','NL','PL','PT','RO','SE','SI','SK'].includes(String($json.data.object.customer_address?.country || '').toUpperCase()) || ($json.data.object.customer_tax_ids || []).length > 0 || Boolean($json.data.object.metadata?.leitweg_id) }}",
+              "leftValue": "={{ ['AT','BE','BG','CY','CZ','DE','DK','EE','ES','FI','FR','GR','HR','HU','IE','IT','LT','LU','LV','MT','NL','PL','PT','RO','SE','SI','SK'].includes(String($json.data.object.customer_address?.country || '').toUpperCase()) || ($json.data.object.customer_tax_ids || []).length > 0 || Boolean($json.data.object.metadata?.zh_buyer_ref || $json.data.object.metadata?.leitweg_id) }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -122,8 +122,7 @@
         "options": {
           "response": {
             "response": {
-              "responseFormat": "file",
-              "outputPropertyName": "data"
+              "responseFormat": "json"
             }
           }
         }
@@ -146,13 +145,57 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.kosit_acceptable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-kosit-03",
+      "name": "Check KoSIT Validation Accepted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1180,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const inv = $('Stripe Invoice Finalized Trigger').item.json.data?.object || {};\nconst out = [];\nfor (const item of $input.all()) {\n  const b64 = item.json.document_b64;\n  if (!b64) {\n    throw new Error('Missing document_b64 in ZugHook response');\n  }\n  const buf = Buffer.from(b64, 'base64');\n  const fileName = item.json.filename || `${inv.number || inv.id || 'invoice'}-zugferd.pdf`;\n  const binaryData = await this.helpers.prepareBinaryData(buf, fileName, 'application/pdf');\n  out.push({\n    json: item.json,\n    binary: { data: binaryData },\n  });\n}\nreturn out;"
+      },
+      "id": "code-decode-03",
+      "name": "Decode ZUGFeRD PDF Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        -40
+      ]
+    },
+    {
+      "parameters": {
         "select": "channel",
         "channelId": {
           "__rl": true,
           "value": "C_BILLING_OPS",
           "mode": "id"
         },
-        "text": "=ZUGFeRD rendering failed for Stripe invoice *{{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}*:\n```{{ $json.error || $json.issues || 'Check buyer address, VAT ID, or seller profile at zughook.dev/app' }}```",
+        "text": "=ZUGFeRD rendering failed for Stripe invoice *{{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}* ({{ $json.kosit_status || 'HTTP_ERROR' }}):\n```{{ $json.error || ($json.issues && JSON.stringify($json.issues)) || ($json.errors && JSON.stringify($json.errors)) || 'Check buyer address, VAT ID, or seller profile at zughook.dev/app' }}```",
         "otherOptions": {}
       },
       "id": "slack-err-03",
@@ -160,7 +203,7 @@
       "type": "n8n-nodes-base.slack",
       "typeVersion": 2.3,
       "position": [
-        1220,
+        1420,
         220
       ],
       "credentials": {
@@ -174,7 +217,7 @@
       "parameters": {
         "operation": "upload",
         "inputDataFieldName": "data",
-        "name": "={{ $('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id }}-zugferd.pdf",
+        "name": "={{ $json.filename || (($('Stripe Invoice Finalized Trigger').item.json.data.object.number || $('Stripe Invoice Finalized Trigger').item.json.data.object.id) + '-zugferd.pdf') }}",
         "driveId": {
           "__rl": true,
           "mode": "list",
@@ -192,7 +235,7 @@
       "type": "n8n-nodes-base.googleDrive",
       "typeVersion": 3,
       "position": [
-        1220,
+        1680,
         -60
       ],
       "credentials": {
@@ -223,7 +266,7 @@
       "type": "n8n-nodes-base.gmail",
       "typeVersion": 2.1,
       "position": [
-        1220,
+        1680,
         90
       ],
       "credentials": {
@@ -268,7 +311,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        1480,
+        1940,
         -60
       ],
       "credentials": {
@@ -307,12 +350,7 @@
       "main": [
         [
           {
-            "node": "Archive PDF/A-3 to Google Drive",
-            "type": "main",
-            "index": 0
-          },
-          {
-            "node": "Email Compliant Invoice to Customer",
+            "node": "Check KoSIT Validation Accepted",
             "type": "main",
             "index": 0
           }
@@ -320,6 +358,40 @@
         [
           {
             "node": "Alert Billing on EN 16931 Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check KoSIT Validation Accepted": {
+      "main": [
+        [
+          {
+            "node": "Decode ZUGFeRD PDF Binary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Billing on EN 16931 Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decode ZUGFeRD PDF Binary": {
+      "main": [
+        [
+          {
+            "node": "Archive PDF/A-3 to Google Drive",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email Compliant Invoice to Customer",
             "type": "main",
             "index": 0
           }
