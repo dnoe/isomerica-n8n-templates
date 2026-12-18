@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Ariba & Coupa cXML Purchase Order Approval Router\n\nConvert raw SAP Ariba, Coupa, Jaggaer, or Oracle `cXML 1.2` OrderRequest XML webhooks directly into deterministic `int64` JSON (`cxmlhook.document/v1`) and route high-value POs for Slack approval.\n\n### How it works\n1. **Receive cXML Webhook:** Accepts raw XML `POST` requests (`rawBody: true`) from procurement portals or `@in.cxmlhook.dev`.\n2. **Parse & Validate (`cxmlhook.dev`):** Calls `POST https://cxmlhook.dev/v1/parse?profile=ariba` (`httpBearerAuth`) and gates on `$json.valid === true && errors_count === 0`. Malformed XML or buyer-profile errors return a `400` cXML `<Response>` + Slack error alert.\n3. **Budget Routing:** Orders with `$json.order.reported_total_minor >= 250000` ($2,500) notify Finance Slack for approval before logging to Google Sheets and replying with `200 OK` cXML `<Response>`.\n\n### Setup\n1. Provision a free Sandbox key at `https://cxmlhook.dev` and configure **cxmlhook API Key** (`httpBearerAuth`).\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Swap `?profile=ariba` to `coupa`, `jaggaer`, `oracle`, or `oci5`.\n- Chain the webhook destination through `spoolhook.dev` to push/pull POs behind NAT into internal ERPs.",
+        "content": "## Ariba & Coupa cXML Purchase Order Approval Router\n\nConvert raw SAP Ariba, Coupa, Jaggaer, or Oracle `cXML 1.2` OrderRequest XML webhooks directly into deterministic `int64` JSON (`cxmlhook.document/v1`) and route high-value POs for Slack approval.\n\n### How it works\n1. **Receive cXML Webhook:** Accepts raw XML `POST` requests (`rawBody: true`) from procurement portals or `@in.cxmlhook.dev`.\n2. **Parse & Validate (`cxmlhook.dev`):** Calls `POST https://cxmlhook.dev/v1/parse?profile=ariba` (`httpBearerAuth`) and gates on `$json.valid === true && errors_count === 0`. Malformed XML or buyer-profile errors return a `400` cXML `<Response>` + Slack error alert.\n3. **Budget Routing:** Orders with `$json.order.reported_total_minor >= 250000` ($2,500) notify Finance Slack for approval before logging to Google Sheets and replying with `200 OK` cXML `<Response>`.\n\n### Setup\n1. Provision a free Sandbox key at `https://cxmlhook.dev` and configure **cxmlhook API Key** (`httpBearerAuth`).\n2. Connect **Slack** and **Google Sheets** credentials.\n\n### Customization\n- Swap `?profile=ariba` to `coupa`, `jaggaer`, `oracle`, or `oci5`.\n- Chain the webhook destination through `spoolhook.dev` to push/pull POs behind NAT into internal ERPs.\n\n**Security:** Configure the `cXML Webhook Header Auth` credential (e.g. `X-Webhook-Secret` header) on `Receive Procurement cXML Webhook` before activating.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -56,7 +56,8 @@
         "responseMode": "responseNode",
         "options": {
           "rawBody": true
-        }
+        },
+        "authentication": "headerAuth"
       },
       "id": "wh-cxml-05",
       "name": "Receive Procurement cXML Webhook",
@@ -66,7 +67,13 @@
         440,
         0
       ],
-      "webhookId": "cxmlhook-po-webhook"
+      "webhookId": "cxmlhook-po-webhook",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "CREDENTIAL_CXML_WEBHOOK_AUTH_ID",
+          "name": "cXML Webhook Header Auth"
+        }
+      }
     },
     {
       "parameters": {

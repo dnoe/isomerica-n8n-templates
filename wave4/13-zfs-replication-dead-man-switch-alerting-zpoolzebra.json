@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## ZFS Replication Dead-Man's Switch & Dual-WAN Witness Alerting\n\nEscalate missed OpenZFS snapshot syncs (`syncoid` / `zebractl`), out-of-band `root zfs hold` alerts, and dual-WAN Starlink / WireGuard BGP ASN failovers from `zpoolzebra.net` to Slack, Email, and an immutable Google Sheets audit log.\n\n### How it works\n1. **Receive Witness / Vault Alert:** Accepts ZpoolZebra `notify.Event` JSON webhook payloads (`kind`, `severity`, `tenant`, `node_id`, `title`, `message`, `fields`, `timestamp`).\n2. **Classify Severity:** Flags `cron_stale`, `cron_failure`, `wg_stale`, `asn_shift`, `pool_degraded`, `pool_capacity_high`, `egress_circuit_breaker_tripped`, `vm_sync_stale`, and `vm_create_failed` (or `critical` / `warn` severity) for escalation while treating `wg_recovered`, `cron_recovered`, and `egress_circuit_breaker_cleared` as recoveries.\n3. **Escalate & Log:** Pings `#infra-oncall` in Slack and emails the sysadmin team immediately on critical/warning events, logs every event in Google Sheets, and acknowledges `200 OK`.\n\n### Setup\n1. Enable webhook alerts in your `https://zpoolzebra.net` witness/vault portal pointing at **Receive ZpoolZebra Alert Webhook**.\n2. Connect **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Filter or customize escalation rules before Slack/Gmail paging by updating **Classify Pool & WAN Severity**.",
+        "content": "## ZFS Replication Dead-Man's Switch & Dual-WAN Witness Alerting\n\nEscalate missed OpenZFS snapshot syncs (`syncoid` / `zebractl`), out-of-band `root zfs hold` alerts, and dual-WAN Starlink / WireGuard BGP ASN failovers from `zpoolzebra.net` to Slack, Email, and an immutable Google Sheets audit log.\n\n### How it works\n1. **Receive Witness / Vault Alert:** Accepts ZpoolZebra `notify.Event` JSON webhook payloads (`kind`, `severity`, `tenant`, `node_id`, `title`, `message`, `fields`, `timestamp`).\n2. **Classify Severity:** Flags `cron_stale`, `cron_failure`, `wg_stale`, `asn_shift`, `pool_degraded`, `pool_capacity_high`, `egress_circuit_breaker_tripped`, `vm_sync_stale`, and `vm_create_failed` (or `critical` / `warn` severity) for escalation while treating `wg_recovered`, `cron_recovered`, and `egress_circuit_breaker_cleared` as recoveries.\n3. **Escalate & Log:** Pings `#infra-oncall` in Slack and emails the sysadmin team immediately on critical/warning events, logs every event in Google Sheets, and acknowledges `200 OK`.\n\n### Setup\n1. Enable webhook alerts in your `https://zpoolzebra.net` witness/vault portal pointing at **Receive ZpoolZebra Alert Webhook**.\n2. Connect **Slack**, **Gmail**, and **Google Sheets** credentials.\n\n### Customization\n- Filter or customize escalation rules before Slack/Gmail paging by updating **Classify Pool & WAN Severity**.\n\n**Security:** Set `ZPOOLZEBRA_WEBHOOK_SECRET` (verifies `X-ZpoolZebra-Signature: sha256=<hex>` over raw body) and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -54,7 +54,9 @@
         "httpMethod": "POST",
         "path": "zpoolzebra-alerts",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {
+          "rawBody": true
+        }
       },
       "id": "wh-zz-13",
       "name": "Receive ZpoolZebra Alert Webhook",
@@ -68,7 +70,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const ALERT_KINDS = new Set([\n  'cron_stale',\n  'cron_failure',\n  'wg_stale',\n  'asn_shift',\n  'pool_degraded',\n  'pool_capacity_high',\n  'egress_circuit_breaker_tripped',\n  'vm_sync_stale',\n  'vm_create_failed',\n]);\nconst RECOVERY_KINDS = new Set([\n  'wg_recovered',\n  'cron_recovered',\n  'egress_circuit_breaker_cleared',\n]);\n\nconst items = $input.all();\nreturn items.map((item) => {\n  const body = item.json.body || item.json || {};\n  const fields = body.fields && typeof body.fields === 'object' ? body.fields : {};\n  const ev = String(body.kind || body.event || body.type || body.status || 'unknown').toLowerCase();\n  const severity = String(body.severity || '').toLowerCase();\n  const recovery = RECOVERY_KINDS.has(ev);\n  const critical = !recovery && (severity === 'critical' || severity === 'warn' || ALERT_KINDS.has(ev));\n  const host = String(body.tenant || body.node_id || body.slug || body.host || body.dataset || 'unknown');\n  const asn = fields.new_asn\n    ? `${fields.prev_asn || '?'} -> ${fields.new_asn}${fields.new_org ? ` (${fields.new_org})` : ''}`\n    : (fields.prev_asn ? String(fields.prev_asn) : String(body.asn || body.peer_asn || 'N/A'));\n  const ipTransition = fields.new_ip ? `${fields.prev_ip || '?'} -> ${fields.new_ip}` : '';\n  const title = String(body.title || '');\n  const message = String(body.message || body.detail || body.title || 'ZpoolZebra state transition');\n  return {\n    json: {\n      critical,\n      recovery,\n      severity,\n      event: ev,\n      kind: ev,\n      tenant: String(body.tenant || ''),\n      node_id: String(body.node_id || ''),\n      host,\n      title,\n      asn,\n      ip_transition: ipTransition,\n      message,\n      observed_at: String(body.timestamp || new Date().toISOString())\n    }\n  };\n});"
+        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyZpoolZebraHMAC(sigHeader, rawBuf, secret) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^sha256=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const expected = crypto.createHmac('sha256', secret).update(rawBuf).digest();\n  const actual = Buffer.from(m[1], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst ALERT_KINDS = new Set([\n  'cron_stale',\n  'cron_failure',\n  'wg_stale',\n  'asn_shift',\n  'pool_degraded',\n  'pool_capacity_high',\n  'egress_circuit_breaker_tripped',\n  'vm_sync_stale',\n  'vm_create_failed',\n]);\nconst RECOVERY_KINDS = new Set([\n  'wg_recovered',\n  'cron_recovered',\n  'egress_circuit_breaker_cleared',\n]);\n\nconst items = $input.all();\nconst secret = getSecret('ZPOOLZEBRA_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const sig = headers['x-zpoolzebra-signature'] || '';\n  const rawBuf = await readRawBody(this, item, i);\n  const sigValid = verifyZpoolZebraHMAC(sig, rawBuf, secret);\n  const body = item.json.body || item.json || {};\n  const fields = body.fields && typeof body.fields === 'object' ? body.fields : {};\n  const ev = String(body.kind || body.event || body.type || body.status || 'unknown').toLowerCase();\n  const severity = String(body.severity || '').toLowerCase();\n  const recovery = RECOVERY_KINDS.has(ev);\n  const critical = sigValid && !recovery && (severity === 'critical' || severity === 'warn' || ALERT_KINDS.has(ev));\n  const host = String(body.tenant || body.node_id || body.slug || body.host || body.dataset || 'unknown');\n  const asn = fields.new_asn\n    ? `${fields.prev_asn || '?'} -> ${fields.new_asn}${fields.new_org ? ` (${fields.new_org})` : ''}`\n    : (fields.prev_asn ? String(fields.prev_asn) : String(body.asn || body.peer_asn || 'N/A'));\n  const ipTransition = fields.new_ip ? `${fields.prev_ip || '?'} -> ${fields.new_ip}` : '';\n  const title = String(body.title || '');\n  const message = String(body.message || body.detail || body.title || 'ZpoolZebra state transition');\n  out.push({\n    json: {\n      sig_valid: sigValid,\n      critical,\n      recovery,\n      severity,\n      event: ev,\n      kind: ev,\n      tenant: String(body.tenant || ''),\n      node_id: String(body.node_id || ''),\n      host,\n      title,\n      asn,\n      ip_transition: ipTransition,\n      message,\n      observed_at: String(body.timestamp || new Date().toISOString())\n    }\n  });\n}\nreturn out;\n"
       },
       "id": "code-zz-13",
       "name": "Classify Pool & WAN Severity",
@@ -216,6 +218,56 @@
         1980,
         0
       ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-if-sig-13",
+              "leftValue": "={{ $json.sig_valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-sig-13",
+      "name": "Verify ZpoolZebra HMAC Signature",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        460,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":false,\"error\":\"invalid webhook signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-13",
+      "name": "Respond 401 Invalid Signature",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        440
+      ]
     }
   ],
   "connections": {
@@ -234,7 +286,7 @@
       "main": [
         [
           {
-            "node": "Filter Critical Backup or WAN Faults",
+            "node": "Verify ZpoolZebra HMAC Signature",
             "type": "main",
             "index": 0
           }
@@ -286,6 +338,24 @@
         [
           {
             "node": "Acknowledge Alert Webhook 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify ZpoolZebra HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "Filter Critical Backup or WAN Faults",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Invalid Signature",
             "type": "main",
             "index": 0
           }

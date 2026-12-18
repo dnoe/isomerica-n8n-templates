@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## GCS File Upload Content-Hash Deduplicator\n\nStop paying for duplicate ETL runs when partners upload identical files to Google Cloud Storage under different filenames or trigger duplicate callbacks.\n\n### How it works\n1. **Edge Content-Hash Dedupe (`sievehook.dev`):** SieveHook inspects incoming pointer webhooks (`{\"file_url\": \"...\"}`), resolves the referenced GCS object's CRC32C + byte length via **0-byte metadata inspection** (`crc32c_size`, zero egress charges), and drops identical file hashes immediately at the edge.\n2. **Process Unique Uploads Only:** Only genuinely new file contents reach n8n with `X-SieveHook-Content-Hash` and `X-SieveHook-Content-Bytes` headers.\n3. **Log & Acknowledge:** Records unique file hashes in Google Sheets and replies `200 OK`.\n\n### Setup\n1. Run **Track B (One-Time Setup)** with your **SieveHook API Key** (`httpBearerAuth`, Pro/Scale plan required for GCS dedupe).\n2. Update `target_url` in Track B to match **Receive Unique GCS Upload Webhook**.\n3. Connect **Google Sheets** credentials.\n\n### Customization\n- Switch `auth_mode` to `\"sa_impersonation\"` for `gs://bucket/object` URIs without signed URLs, or set `hash_mode` to `\"sha256_stream\"` on Scale for cryptographic streaming hashes up to 128 MiB.",
+        "content": "## GCS File Upload Content-Hash Deduplicator\n\nStop paying for duplicate ETL runs when partners upload identical files to Google Cloud Storage under different filenames or trigger duplicate callbacks.\n\n### How it works\n1. **Edge Content-Hash Dedupe (`sievehook.dev`):** SieveHook inspects incoming pointer webhooks (`{\"file_url\": \"...\"}`), resolves the referenced GCS object's CRC32C + byte length via **0-byte metadata inspection** (`crc32c_size`, zero egress charges), and drops identical file hashes immediately at the edge.\n2. **Process Unique Uploads Only:** Only genuinely new file contents reach n8n with `X-SieveHook-Content-Hash` and `X-SieveHook-Content-Bytes` headers.\n3. **Log & Acknowledge:** Records unique file hashes in Google Sheets and replies `200 OK`.\n\n### Setup\n1. Run **Track B (One-Time Setup)** with your **SieveHook API Key** (`httpBearerAuth`, Pro/Scale plan required for GCS dedupe).\n2. Update `target_url` in Track B to match **Receive Unique GCS Upload Webhook**.\n3. Connect **Google Sheets** credentials.\n\n### Customization\n- Switch `auth_mode` to `\"sa_impersonation\"` for `gs://bucket/object` URIs without signed URLs, or set `hash_mode` to `\"sha256_stream\"` on Scale for cryptographic streaming hashes up to 128 MiB.\n\n**Setup & Security:** Replace `your-gcs-upload-bucket` in `allowed_buckets` before provisioning. Set `SIEVEHOOK_WEBHOOK_SECRET` (from the created route's `signing_secret`) and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n.",
         "height": 420,
         "width": 520,
         "color": 3
@@ -54,7 +54,9 @@
         "httpMethod": "POST",
         "path": "gcs-unique-uploads",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {
+          "rawBody": true
+        }
       },
       "id": "wh-gcs-14",
       "name": "Receive Unique GCS Upload Webhook",
@@ -68,7 +70,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const items = $input.all();\nreturn items.map((item) => {\n  const headers = item.json.headers || {};\n  const body = item.json.body || item.json;\n  return {\n    json: {\n      file_url: String(body.file_url || ''),\n      content_hash: String(headers['x-sievehook-content-hash'] || headers['x-hook-dedupe-key'] || ''),\n      content_bytes: Number(headers['x-sievehook-content-bytes'] || 0),\n      received_at: new Date().toISOString()\n    }\n  };\n});"
+        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('SIEVEHOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-sievehook-signature'] || headers['x-hook-signature'] || '';\n  const rawBuf = await readRawBody(this, item, i);\n  const sigValid = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n  out.push({\n    json: {\n      sig_valid: sigValid,\n      file_url: String(body.file_url || ''),\n      content_hash: String(headers['x-sievehook-content-hash'] || headers['x-hook-dedupe-key'] || ''),\n      content_bytes: Number(headers['x-sievehook-content-bytes'] || 0),\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
       },
       "id": "code-gcs-14",
       "name": "Extract GCS Content Hash Headers",
@@ -157,7 +159,7 @@
         "genericAuthType": "httpBearerAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"name\": \"n8n-gcs-content-dedupe\",\n  \"target_url\": \"https://YOUR_N8N_HOST/webhook/gcs-unique-uploads\",\n  \"mode\": \"filter_out\",\n  \"dedupe_window_sec\": 604800,\n  \"forward_dedupe_header\": true,\n  \"gcs_dedupe\": {\n    \"enabled\": true,\n    \"url_jsonpath\": \"$.file_url\",\n    \"auth_mode\": \"signed_url\",\n    \"hash_mode\": \"crc32c_size\",\n    \"on_error\": \"fail_upstream\"\n  }\n}",
+        "jsonBody": "{\n  \"name\": \"n8n-gcs-content-dedupe\",\n  \"target_url\": \"https://YOUR_N8N_HOST/webhook/gcs-unique-uploads\",\n  \"mode\": \"filter_out\",\n  \"dedupe_window_sec\": 604800,\n  \"forward_dedupe_header\": true,\n  \"gcs_dedupe\": {\n    \"enabled\": true,\n    \"uri_jsonpath\": \"$.file_url\",\n    \"auth_mode\": \"signed_url\",\n    \"allowed_buckets\": [\"your-gcs-upload-bucket\"],\n    \"hash_mode\": \"crc32c_size\",\n    \"on_error\": \"fail_upstream\"\n  }\n}",
         "options": {}
       },
       "id": "http-create-gcs-14",
@@ -174,6 +176,56 @@
           "name": "SieveHook API Key"
         }
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-if-sig-14",
+              "leftValue": "={{ $json.sig_valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-sig-14",
+      "name": "Verify SieveHook HMAC Signature",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        460,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":false,\"error\":\"invalid webhook signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-14",
+      "name": "Respond 401 Invalid Signature",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        440
+      ]
     }
   ],
   "connections": {
@@ -192,7 +244,7 @@
       "main": [
         [
           {
-            "node": "Log Unique GCS Object to Google Sheets",
+            "node": "Verify SieveHook HMAC Signature",
             "type": "main",
             "index": 0
           }
@@ -215,6 +267,24 @@
         [
           {
             "node": "Create SieveHook GCS Dedupe Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify SieveHook HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "Log Unique GCS Object to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Invalid Signature",
             "type": "main",
             "index": 0
           }
