@@ -172,11 +172,11 @@
           },
           "conditions": [
             {
-              "leftValue": "={{ ($json.issues || $json.errors || []).length }}",
-              "rightValue": 0,
+              "leftValue": "={{ $json.valid === false || Number($json.errors_count || 0) > 0 || ($json.diagnostics || []).length > 0 }}",
+              "rightValue": true,
               "operator": {
-                "type": "number",
-                "operation": "gt"
+                "type": "boolean",
+                "operation": "true"
               }
             }
           ],
@@ -196,9 +196,9 @@
     {
       "parameters": {
         "sendTo": "outside-counsel-billing@lawfirm.example",
-        "subject": "=Pre-Flight LEDES Corrections Required: {{ $json.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
+        "subject": "=Pre-Flight LEDES Corrections Required: {{ $json.invoices?.[0]?.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
         "emailType": "text",
-        "message": "=Your LEDES submission failed automated Legal Tracker pre-flight checks. Please correct these line items and re-upload:\n\n{{ JSON.stringify($json.issues || $json.errors, null, 2) }}",
+        "message": "=Your LEDES submission failed automated Legal Tracker pre-flight checks. Please correct these line items and re-upload:\n\n{{ JSON.stringify($json.diagnostics || [], null, 2) }}",
         "options": {}
       },
       "id": "gmail-reject-09",
@@ -232,11 +232,11 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "invoice_number": "={{ $json.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
-            "firm_id": "={{ $json.law_firm_id || '' }}",
-            "matter_id": "={{ $json.matter_id || '' }}",
-            "total_minor": "={{ $json.total_minor || 0 }}",
-            "currency": "={{ $json.currency || 'USD' }}",
+            "invoice_number": "={{ $json.invoices?.[0]?.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}",
+            "firm_id": "={{ $json.invoices?.[0]?.law_firm_id || '' }}",
+            "matter_id": "={{ $json.invoices?.[0]?.law_firm_matter_id || $json.invoices?.[0]?.client_matter_id || '' }}",
+            "total_minor": "={{ $json.invoices?.[0]?.reported_total_minor ?? 0 }}",
+            "currency": "={{ $json.invoices?.[0]?.currency || 'USD' }}",
             "status": "PREFLIGHT_PASS"
           },
           "matchingColumns": [
@@ -268,7 +268,7 @@
           "value": "C_LEGAL_OPS",
           "mode": "id"
         },
-        "text": "=Approved LEDES invoice ready for e-billing upload:\n*Invoice:* {{ $json.invoice_number }}\n*Total Minor:* {{ $json.total_minor }} {{ $json.currency }}",
+        "text": "=Approved LEDES invoice ready for e-billing upload:\n*Invoice:* {{ $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.invoice_number || $json.invoice_number || $('Watch Legal Billing Drop Folder').item.json.name }}\n*Firm:* {{ $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.law_firm_id || $json.firm_id || '' }} | *Matter:* {{ $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.law_firm_matter_id || $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.client_matter_id || $json.matter_id || '' }}\n*Total Minor:* {{ $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.reported_total_minor ?? $json.total_minor ?? 0 }} {{ $('Audit LEDES Pre-Flight via ledeshook').item.json.invoices?.[0]?.currency || $json.currency || 'USD' }}",
         "otherOptions": {}
       },
       "id": "slack-pass-09",
