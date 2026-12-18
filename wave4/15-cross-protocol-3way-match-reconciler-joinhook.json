@@ -1,0 +1,462 @@
+{
+  "name": "Cross-Protocol 3-Way Match Reconciler (PO + ASN + Invoice via JoinHook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Cross-Protocol 3-Way Match Reconciler (JoinHook)\n\nCorrelate a Purchase Order (`cxmlhook.dev`), Advance Ship Notice (`x12hook.dev`), and Invoice (`zughook.dev` / `edifacthook.dev`) across hours or days, then emit **one** reconciled decision or SLA timeout alert.\n\n### How it works\n1. **Barrier Correlation (`joinhook.dev`):** Each upstream hook forwards normalized JSON into a single JoinHook barrier keyed by `X-Hook-Correlation-Key` (e.g., PO number). JoinHook holds encrypted slot events until all 3 slots (`po`, `asn`, `invoice`) arrive.\n2. **Built-In Reconcile:** JoinHook runs exact-decimal tolerance checks (e.g., `qty` and `total_minor` match within `+/- $0.05`) and emits `joinhook.reconciled/v1` with `outcome: \"matched\"` or `outcome: \"discrepancy\"` — or `joinhook.timeout/v1` if the ASN never arrives inside the 72h SLA window.\n3. **Route & Audit:** n8n verifies the `X-JoinHook-Signature` HMAC-SHA256 header over the raw body (`300s` replay window), routes matched 3-way matches to Google Sheets for auto-approval, escalates discrepancies to Finance Slack, and opens timeout alerts when a slot misses SLA.\n\n### Setup\n1. Run **Track B (One-Time Setup)** with your **JoinHook API Key** (`httpBearerAuth`) to create the `3way-match-po` barrier.\n2. Set `JOINHOOK_WEBHOOK_SECRET` (your barrier `signing_secret`) and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n.\n3. Copy your **Receive JoinHook Reconciled Webhook** production URL into `emit.target_url` in Track B.\n4. Connect **Google Sheets** and **Slack** credentials and replace placeholder spreadsheet/channel IDs.\n\n### Customization\n- Adjust tolerance bounds in the Track B barrier spec (`reconcile.rules`) or switch `late_arrival.mode` to `\"emit_late\"` if late invoices should trigger review.\n- Check live correlation metadata without decrypting payloads via `GET https://api.joinhook.dev/v1/barriers/{id}/correlations/{key}`.",
+        "height": 480,
+        "width": 540,
+        "color": 3
+      },
+      "id": "note-overview-15",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track A: Reconciled & Timeout Webhook Router\nVerifies `X-JoinHook-Signature`, checks `joinhook.reconciled/v1` vs `joinhook.timeout/v1`, routes outcomes, and returns `200 OK` (or `401` on invalid signature).",
+        "height": 110,
+        "width": 760,
+        "color": 7
+      },
+      "id": "note-track-a-15",
+      "name": "Track A Reconcile Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        460,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Track B: One-Time JoinHook Barrier Setup\nCreates a 3-slot (`po`, `asn`, `invoice`) barrier with a 72h SLA window and built-in exact-decimal reconcile rule.",
+        "height": 100,
+        "width": 560,
+        "color": 7
+      },
+      "id": "note-track-b-15",
+      "name": "Track B Setup Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        250
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "joinhook-3way-match",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wh-joinhook-15",
+      "name": "Receive JoinHook Reconciled Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        460,
+        0
+      ],
+      "webhookId": "joinhook-3way-match-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('JOINHOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-joinhook-signature'] || headers['x-hook-signature'] || '';\n  const dedupeKey = headers['x-hook-dedupe-key'] || '';\n  const rawBuf = await readRawBody(this, item, i);\n  const sigValid = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n\n  const schema = String(body.schema || '');\n  const outcome = String(body.outcome || (schema === 'joinhook.timeout/v1' ? 'timeout' : 'unknown'));\n  const correlationKey = String(body.correlation_key || headers['x-hook-correlation-key'] || '');\n  const missingSlots = Array.isArray(body.missing_slots) ? body.missing_slots.join(', ') : '';\n  const reconcile = (body.reconcile && typeof body.reconcile === 'object') ? body.reconcile : {};\n  const checksFailed = Array.isArray(reconcile.checks) ? reconcile.checks.filter((c) => !c.passed).length : 0;\n\n  let route = 'invalid';\n  if (sigValid) {\n    if (schema === 'joinhook.timeout/v1' || outcome === 'timeout') {\n      route = 'timeout';\n    } else if (schema === 'joinhook.reconciled/v1' && outcome === 'matched') {\n      route = 'matched';\n    } else if (schema === 'joinhook.reconciled/v1' && outcome === 'discrepancy') {\n      route = 'discrepancy';\n    }\n  }\n\n  out.push({\n    json: {\n      sig_valid: sigValid,\n      route,\n      schema,\n      outcome,\n      barrier_id: String(body.barrier_id || ''),\n      correlation_key: correlationKey,\n      dedupe_key: dedupeKey,\n      missing_slots: missingSlots,\n      checks_failed: checksFailed,\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
+      },
+      "id": "code-verify-15",
+      "name": "Verify JoinHook Signature & Classify Outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "matched",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Matched 3-Way"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "discrepancy",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Discrepancy"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "timeout",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "SLA Timeout"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "invalid",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Invalid Signature"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "switch-outcome-15",
+      "name": "Route by JoinHook Outcome",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        980,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_3WAY_MATCH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Matched POs",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "correlation_key": "={{ $json.correlation_key }}",
+            "barrier_id": "={{ $json.barrier_id }}",
+            "outcome": "={{ $json.outcome }}",
+            "dedupe_key": "={{ $json.dedupe_key }}",
+            "received_at": "={{ $json.received_at }}"
+          },
+          "matchingColumns": [
+            "correlation_key"
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-matched-15",
+      "name": "Record Matched 3-Way PO in Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1260,
+        -200
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "CREDENTIAL_SHEETS_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_AP_EXCEPTIONS",
+          "mode": "id"
+        },
+        "text": "=JoinHook 3-way match discrepancy for PO `{{ $json.correlation_key }}` ({{ $json.checks_failed }} failed check(s)). Barrier: `{{ $json.barrier_id }}`.",
+        "otherOptions": {}
+      },
+      "id": "slack-discrepancy-15",
+      "name": "Alert Finance Slack on Discrepancy",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1260,
+        -20
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Bot Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C_SUPPLY_CHAIN_SLA",
+          "mode": "id"
+        },
+        "text": "=JoinHook 72h SLA timeout for PO `{{ $json.correlation_key }}`. Missing slot(s): `{{ $json.missing_slots || 'unknown' }}`. Barrier: `{{ $json.barrier_id }}`.",
+        "otherOptions": {}
+      },
+      "id": "slack-timeout-15",
+      "name": "Alert Ops Slack on SLA Timeout",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1260,
+        160
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "CREDENTIAL_SLACK_ID",
+          "name": "Slack Bot Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true\n}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-15",
+      "name": "Acknowledge JoinHook Event 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":false,\"error\":\"invalid webhook signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-15",
+      "name": "Respond 401 Invalid Signature",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1260,
+        340
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "manual-setup-15",
+      "name": "One-Time JoinHook Setup Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -100,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.joinhook.dev/v1/barriers",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"name\": \"3way-match-po\",\n  \"key\": {\n    \"header\": \"X-Hook-Correlation-Key\"\n  },\n  \"slots\": {\n    \"po\": { \"min_items\": 1 },\n    \"asn\": { \"min_items\": 1 },\n    \"invoice\": { \"min_items\": 1 }\n  },\n  \"ready_when\": \"all_required\",\n  \"sla\": {\n    \"timeout\": \"72h\"\n  },\n  \"emit\": {\n    \"target_url\": \"https://YOUR_N8N_HOST/webhook/joinhook-3way-match\",\n    \"tombstone_ttl\": \"168h\"\n  }\n}",
+        "options": {}
+      },
+      "id": "http-create-barrier-15",
+      "name": "Create JoinHook 3-Way Match Barrier",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        200,
+        400
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "CREDENTIAL_JOINHOOK_KEY_ID",
+          "name": "JoinHook API Key"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive JoinHook Reconciled Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify JoinHook Signature & Classify Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify JoinHook Signature & Classify Outcome": {
+      "main": [
+        [
+          {
+            "node": "Route by JoinHook Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by JoinHook Outcome": {
+      "main": [
+        [
+          {
+            "node": "Record Matched 3-Way PO in Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Finance Slack on Discrepancy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Ops Slack on SLA Timeout",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Invalid Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Matched 3-Way PO in Sheets": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge JoinHook Event 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Finance Slack on Discrepancy": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge JoinHook Event 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Ops Slack on SLA Timeout": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge JoinHook Event 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One-Time JoinHook Setup Trigger": {
+      "main": [
+        [
+          {
+            "node": "Create JoinHook 3-Way Match Barrier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}

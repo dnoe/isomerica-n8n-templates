@@ -12,13 +12,13 @@ DEFAULT_NODE_RE = re.compile(
     re.IGNORECASE,
 )
 SECRET_PATTERNS = [
-    re.compile(r"sh_live_[A-Za-z0-9]{8,}"),
-    re.compile(r"r88_(?:live|test)_[A-Za-z0-9]{8,}"),
-    re.compile(r"zh_(?:live|test)_[A-Za-z0-9]{8,}"),
+    re.compile(r"(?:jhk|mhk|svk|sh|x12|cxl|as2|edf|ch|lds|xer|gps|ocp|zh|r88)_(?:live|test)_[A-Za-z0-9]{8,}"),
+    re.compile(r"(?:zzk|zzm|zzhc)_[A-Za-z0-9_-]{8,}"),
     re.compile(r"sk_(?:live|test)_[A-Za-z0-9]{8,}"),
     re.compile(r"whsec_[A-Za-z0-9]{8,}"),
     re.compile(r"xoxb-[A-Za-z0-9-]{10,}"),
 ]
+SIG_CHECK_RE = re.compile(r"sig_valid|x-[a-z0-9-]+-signature", re.IGNORECASE)
 
 
 def validate_file(path: pathlib.Path) -> list[str]:
@@ -45,6 +45,8 @@ def validate_file(path: pathlib.Path) -> list[str]:
     node_names: set[str] = set()
     has_yellow_overview = False
     has_non_sticky = False
+    has_hmac_code = False
+    webhooks_missing_raw_body: list[str] = []
 
     for node in nodes:
         nid = str(node.get("id") or "").strip()
@@ -69,8 +71,8 @@ def validate_file(path: pathlib.Path) -> list[str]:
         if not isinstance(pos, list) or len(pos) != 2:
             errors.append(f"node {nname!r} invalid position {pos!r}")
 
+        params = node.get("parameters", {})
         if ntype == "n8n-nodes-base.stickyNote":
-            params = node.get("parameters", {})
             content = str(params.get("content") or "")
             if params.get("color") == 3:
                 if "### How it works" in content and "### Setup" in content:
@@ -79,6 +81,28 @@ def validate_file(path: pathlib.Path) -> list[str]:
                     errors.append(f"yellow stickyNote {nname!r} must include '### How it works' and '### Setup'")
         else:
             has_non_sticky = True
+
+        if ntype == "n8n-nodes-base.code":
+            js_code = str(params.get("jsCode") or "")
+            if SIG_CHECK_RE.search(js_code):
+                if "createHmac" not in js_code or "timingSafeEqual" not in js_code:
+                    errors.append(
+                        f"code node {nname!r} performs signature check without crypto.createHmac + crypto.timingSafeEqual"
+                    )
+                else:
+                    has_hmac_code = True
+        elif ntype == "n8n-nodes-base.webhook":
+            opts = params.get("options") if isinstance(params.get("options"), dict) else {}
+            if opts.get("rawBody") is not True:
+                webhooks_missing_raw_body.append(nname)
+        elif ntype == "n8n-nodes-base.httpRequest":
+            url = str(params.get("url") or "").strip()
+            if not url or not (url.startswith("http://") or url.startswith("https://") or url.startswith("=")):
+                errors.append(f"httpRequest node {nname!r} missing valid url: {url!r}")
+
+    if has_hmac_code and webhooks_missing_raw_body:
+        for wname in webhooks_missing_raw_body:
+            errors.append(f"webhook node {wname!r} must set options.rawBody=true when verifying HMAC signatures")
 
     if not has_yellow_overview:
         errors.append("missing top-level yellow overview stickyNote (color: 3)")

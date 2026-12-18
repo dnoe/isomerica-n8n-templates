@@ -73,6 +73,9 @@ Every template is validated to include:
 14. **GCS File Upload Content-Hash Deduplicator (`sievehook.dev` 0-Byte CRC32C)**
     - File: [`wave4/14-gcs-file-upload-content-hash-deduplicator-sievehook.json`](wave4/14-gcs-file-upload-content-hash-deduplicator-sievehook.json)
     - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/14-gcs-file-upload-content-hash-deduplicator-sievehook.json`
+15. **Cross-Protocol 3-Way Match Reconciler (`joinhook.dev` PO + ASN + Invoice)**
+    - File: [`wave4/15-cross-protocol-3way-match-reconciler-joinhook.json`](wave4/15-cross-protocol-3way-match-reconciler-joinhook.json)
+    - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/15-cross-protocol-3way-match-reconciler-joinhook.json`
 
 ---
 
