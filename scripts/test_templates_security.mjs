@@ -238,4 +238,60 @@ for (const tc of tsTemplates) {
   assert.ok(dlqJs.includes('last_status') && !dlqJs.includes('status_code'));
 }
 
+// NIT-CMK wave1/04 hardening (single responder, retryOnFail: false, executionTimeout < 15s, minor-unit currency, X-SpoolHook-Event-Id & X-SpoolHook-Replay)
+{
+  const d4 = loadTemplate('wave1/04-fault-tolerant-multi-provider-webhook-pipeline.json');
+
+  // 1. Single deterministic Respond to Webhook node and no continueErrorOutput on Sheets nodes
+  const responders = d4.nodes.filter((n) => n.type === 'n8n-nodes-base.respondToWebhook');
+  assert.equal(responders.length, 1, 'wave1/04 must have exactly 1 Respond to Webhook node');
+  const sheetsNodes = d4.nodes.filter((n) => n.type === 'n8n-nodes-base.googleSheets');
+  assert.ok(sheetsNodes.length >= 5, 'wave1/04 expected 5 Google Sheets nodes');
+  for (const s of sheetsNodes) {
+    assert.equal(s.retryOnFail, false, `Sheets node ${s.id} must explicitly set retryOnFail: false`);
+    assert.notEqual(s.onError, 'continueErrorOutput', `Sheets node ${s.id} must not use continueErrorOutput`);
+  }
+
+  // 2. Explicit workflow executionTimeout strictly below SpoolHook's 15s delivery timeout
+  assert.equal(typeof d4.settings?.executionTimeout, 'number', 'wave1/04 must set numeric settings.executionTimeout');
+  assert.ok(d4.settings.executionTimeout > 0 && d4.settings.executionTimeout < 15, 'wave1/04 executionTimeout must be < 15s');
+
+  // 3. Minor-unit currency (USD 2-dec, JPY 0-dec, KWD 3-dec) + X-SpoolHook-Event-Id + X-SpoolHook-Replay
+  const js = getNode(d4, 'code-verify-04').parameters.jsCode;
+  const env = { SPOOLHOOK_WEBHOOK_SECRET: secret };
+  for (const tc of [
+    { amount_minor: 5000, currency: 'usd', wantFmt: '50.00 USD', wantDecimals: 2, wantHigh: false },
+    { amount_minor: 50000, currency: 'usd', wantFmt: '500.00 USD', wantDecimals: 2, wantHigh: true },
+    { amount_minor: 5000, currency: 'jpy', wantFmt: '5000 JPY', wantDecimals: 0, wantHigh: true },
+    { amount_minor: 1250, currency: 'kwd', wantFmt: '1.250 KWD', wantDecimals: 3, wantHigh: false },
+  ]) {
+    const payload = { event_id: 'evt_src', event_type: 'payment_succeeded', amount_minor: tc.amount_minor, currency: tc.currency };
+    const rawBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+    const item = {
+      json: {
+        headers: {
+          'x-spoolhook-signature': signTS(secret, rawBuf, nowSec),
+          'x-spoolhook-event-id': 'evt_spool_123',
+          'x-spoolhook-replay': 'true',
+          'x-spoolhook-replay-count': '2',
+        },
+        body: payload,
+      },
+      binary: { data: { data: rawBuf.toString('base64') } },
+    };
+    const res = await runCode(js, [item], env);
+    const out = res[0].json;
+    assert.equal(out.sig_valid, true);
+    assert.equal(out.amount_minor, tc.amount_minor);
+    assert.equal(out.currency, tc.currency.toUpperCase());
+    assert.equal(out.currency_minor_units, tc.wantDecimals);
+    assert.equal(out.amount_formatted, tc.wantFmt);
+    assert.equal(out.is_high_value, tc.wantHigh);
+    assert.equal(out.spoolhook_event_id, 'evt_spool_123');
+    assert.equal(out.idempotency_key, 'evt_spool_123');
+    assert.equal(out.is_replay, true);
+    assert.equal(out.replay_count, 2);
+  }
+}
+
 console.log('ALL N8N TEMPLATE SECURITY & CONTRACT CHECKS PASSED');

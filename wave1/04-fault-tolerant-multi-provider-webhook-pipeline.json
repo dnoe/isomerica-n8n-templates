@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Fault-Tolerant Multi-Provider Webhook Pipeline\n\nProduction-grade revenue webhook architecture that eliminates duplicate retries, normalizes inconsistent provider payloads into one canonical schema, enriches events against a CRM sheet, routes across 4 business outcomes, and monitors/replays dead-lettered deliveries.\n\n### How it works\n1. **Edge Filter & Dedupe (`sievehook.dev`):** Drops test/sandbox events (`livemode: false`), zero-amount charges, and duplicate business keys (`$.data.object.id+$.type`) at the edge before they ever consume n8n executions.\n2. **Deterministic Schema Normalization (`maphook.dev`):** Maps provider-specific billing events (`charge.succeeded`, `charge.refunded`, `charge.dispute.created`, `customer.subscription.deleted`) into a single canonical `RevenueEvent` JSON contract.\n3. **Encrypted Durable Spool (`spoolhook.dev`):** Buffers normalized events with AES-256-GCM encryption, per-customer FIFO ordering, exponential retries, and a Dead-Letter Queue (DLQ).\n4. **Live n8n Processor (Lane 1):** Verifies HMAC signatures, looks up the customer in a CRM Google Sheet, routes by normalized event type (`payment_succeeded`, `refund_issued`, `dispute_opened`, `lifecycle_other`), alerts Slack or sends Gmail receipts, and returns `200 OK` (instant crypto-shred) or `500` (automatic SpoolHook retry) on downstream Sheets errors.\n5. **DLQ Monitor & Replay (Lane 3):** Polls SpoolHook's DLQ hourly to alert Ops on stuck events, with a one-click manual replay path.\n\n### Setup\n1. Create Bearer Auth credentials for **SieveHook API Key**, **MapHook API Key**, and **SpoolHook API Key** (free sandbox keys work out of the box), plus OAuth2 credentials for **Google Sheets**, **Slack**, and **Gmail**.\n2. In **Lane 2 (`Pipeline Provisioning Config`)**, set your production n8n Webhook URL and signing secrets, then click **Execute** on `One-Time Pipeline Setup Trigger` once to provision SpoolHook -> MapHook -> SieveHook automatically.\n3. Paste the `sievehook_ingest_url` from `Format Pipeline Provisioning Summary` into Stripe (or any webhook provider) and paste `spoolhook_queue_id` into **Lane 3 (`DLQ Monitor Settings` & `Replay All DLQ Events`)**.\n4. Replace placeholder Google Sheet IDs and Slack channel IDs, then activate the workflow.\n\n### Customization\n- Adjust the VIP threshold (`50000` cents = $500) in **Verify Signature & Parse Canonical Event**.\n- Add additional provider rules (Shopify, Paddle, Lemon Squeezy) inside **Create MapHook Normalization Route** without changing any downstream n8n nodes.\n- Need behind-NAT delivery without exposing an n8n webhook URL? Change SpoolHook queue `mode` from `\"push\"` to `\"pull\"`.\n\n**Security:** Set `SPOOLHOOK_WEBHOOK_SECRET` and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n for live HMAC-SHA256 verification (300s replay window).",
+        "content": "## Fault-Tolerant Multi-Provider Webhook Pipeline\n\nProduction-grade revenue webhook architecture that eliminates duplicate retries, normalizes inconsistent provider payloads into one canonical schema, enriches events against a CRM sheet, routes across 4 business outcomes, and monitors/replays dead-lettered deliveries.\n\n### How it works\n1. **Edge Filter & Dedupe (`sievehook.dev`):** Drops test/sandbox events (`livemode: false`), zero-amount charges, and duplicate business keys (`$.data.object.id+$.type`) at the edge before they ever consume n8n executions.\n2. **Deterministic Schema Normalization (`maphook.dev`):** Maps provider-specific billing events (`charge.succeeded`, `charge.refunded`, `charge.dispute.created`, `customer.subscription.deleted`) into a single canonical `RevenueEvent` JSON contract using exact integer minor units (`amount_minor`) + ISO 4217 `currency`.\n3. **Encrypted Durable Spool (`spoolhook.dev`):** Buffers normalized events with AES-256-GCM encryption, per-customer FIFO ordering, exponential retries, and a Dead-Letter Queue (DLQ).\n4. **Live n8n Processor (Lane 1):** Verifies HMAC signatures, extracts `X-SpoolHook-Event-Id` for per-step idempotency and `X-SpoolHook-Replay` to suppress duplicate Slack/Gmail alerts during DLQ replays, upserts into Google Sheets (`retryOnFail: false` so SpoolHook owns retries and `Retry-After`), and funnels all outcomes through a **single deterministic `Respond to Webhook` node** (`200 OK` crypto-shred, `401` invalid signature, or `500` retryable error) under an explicit `12s` workflow timeout (< SpoolHook's `15s` delivery timeout).\n5. **DLQ Monitor & Replay (Lane 3):** Polls SpoolHook's DLQ hourly to alert Ops on stuck events, with a one-click manual replay path (`{\"all\": true}`).\n\n### Setup\n1. Create Bearer Auth credentials for **SieveHook API Key**, **MapHook API Key**, and **SpoolHook API Key** (free sandbox keys work out of the box), plus OAuth2 credentials for **Google Sheets**, **Slack**, and **Gmail**.\n2. In **Lane 2 (`Pipeline Provisioning Config`)**, set your production n8n Webhook URL and signing secrets, then click **Execute** on `One-Time Pipeline Setup Trigger` once to provision SpoolHook -> MapHook -> SieveHook automatically.\n3. Paste the `sievehook_ingest_url` from `Format Pipeline Provisioning Summary` into Stripe (or any webhook provider) and paste `spoolhook_queue_id` into **Lane 3 (`DLQ Monitor Settings` & `Replay All DLQ Events`)**.\n4. Replace placeholder Google Sheet IDs and Slack channel IDs, then activate the workflow.\n\n### Customization\n- Adjust the VIP threshold (`500` major currency units, scaled by ISO 4217 minor-unit precision) in **Verify Signature & Parse Canonical Event**.\n- Add additional provider rules (Shopify, Paddle, Lemon Squeezy) inside **Create MapHook Normalization Route** without changing any downstream n8n nodes.\n- Per-step idempotency: every ledger upsert matches on `idempotency_key` (`X-SpoolHook-Event-Id`, falling back to `X-Hook-Dedupe-Key` / `event_id`). When `X-SpoolHook-Replay: true` is present on a DLQ replay, ledger upserts still run idempotently while non-idempotent Slack/Gmail side-effects are skipped.\n- Need behind-NAT delivery without exposing an n8n webhook URL? Change SpoolHook queue `mode` from `\"push\"` to `\"pull\"`.\n\n**Security:** Set `SPOOLHOOK_WEBHOOK_SECRET` and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on n8n for live HMAC-SHA256 verification (300s replay window).",
         "height": 560,
         "width": 560,
         "color": 3
@@ -19,7 +19,7 @@
     },
     {
       "parameters": {
-        "content": "### Lane 1: Live Multi-Provider Event Processor\nReceives signed, normalized `RevenueEvent` payloads from SpoolHook, enriches against a CRM Google Sheet, branches across 4 operational flows, and returns `200 OK` (crypto-shred) or `500` (trigger retry) on downstream storage errors.",
+        "content": "### Lane 1: Live Multi-Provider Event Processor (12s Timeout, Single Responder)\nVerifies HMAC-SHA256, normalizes exact integer `amount_minor` + ISO 4217 `currency`, keys ledger upserts on `X-SpoolHook-Event-Id` (`retryOnFail: false`), suppresses Slack/Gmail side-effects on `X-SpoolHook-Replay: true`, and emits one deterministic HTTP response (`200`, `401`, or `500`).",
         "height": 110,
         "width": 1960,
         "color": 7
@@ -86,7 +86,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('SPOOLHOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-spoolhook-signature'] || headers['x-hook-signature'] || '';\n  const dedupeKey = String(headers['x-hook-dedupe-key'] || headers['x-spoolhook-event-id'] || body.event_id || '').trim();\n  const rawBuf = await readRawBody(this, item, i);\n  const sigValid = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n\n  const eventType = String(body.event_type || 'lifecycle_other').trim();\n  const provider = String(body.provider || 'unknown').trim();\n  const amountCents = Number(body.amount_cents ?? 0);\n  const safeAmountCents = Number.isFinite(amountCents) ? Math.round(amountCents) : 0;\n  const currency = String(body.currency || 'USD').toUpperCase();\n  const customerEmail = String(body.customer_email || 'unknown@example.com').trim().toLowerCase();\n  const orderRef = String(body.order_ref || body.event_id || 'n/a').trim();\n\n  out.push({\n    json: {\n      sig_valid: sigValid,\n      dedupe_key: dedupeKey,\n      event_id: String(body.event_id || dedupeKey || ''),\n      provider,\n      event_type: eventType,\n      customer_email: customerEmail,\n      amount_cents: safeAmountCents,\n      amount_formatted: `${(safeAmountCents / 100).toFixed(2)} ${currency}`,\n      currency,\n      order_ref: orderRef,\n      is_high_value: safeAmountCents >= 50000,\n      occurred_at: String(body.occurred_at || new Date().toISOString()),\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
+        "jsCode": "const crypto = require('crypto');\n\nconst ZERO_DECIMAL_CURRENCIES = new Set([\n  'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW',\n  'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'\n]);\nconst THREE_DECIMAL_CURRENCIES = new Set([\n  'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'\n]);\n\nfunction currencyMinorUnits(code) {\n  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;\n  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;\n  return 2;\n}\n\nfunction formatMinorAmount(minorInt, currency, decimals) {\n  if (decimals === 0) return `${minorInt} ${currency}`;\n  const sign = minorInt < 0 ? '-' : '';\n  const abs = Math.abs(minorInt);\n  const scale = 10 ** decimals;\n  const whole = Math.floor(abs / scale);\n  const frac = String(abs % scale).padStart(decimals, '0');\n  return `${sign}${whole}.${frac} ${currency}`;\n}\n\nfunction normalizeHeaders(h) {\n  const out = {};\n  if (h && typeof h === 'object') {\n    for (const [k, v] of Object.entries(h)) {\n      out[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '');\n    }\n  }\n  return out;\n}\n\nasync function readRawBody(ctx, item, idx) {\n  if (ctx && ctx.helpers && typeof ctx.helpers.getBinaryDataBuffer === 'function' && item.binary && item.binary.data) {\n    try {\n      return await ctx.helpers.getBinaryDataBuffer(idx, 'data');\n    } catch (_) {}\n  }\n  if (item.binary && item.binary.data && typeof item.binary.data.data === 'string' && item.binary.data.data.length > 0) {\n    return Buffer.from(item.binary.data.data, 'base64');\n  }\n  if (typeof item.json.rawBody === 'string') {\n    return Buffer.from(item.json.rawBody, 'utf8');\n  }\n  if (Buffer.isBuffer(item.json.rawBody)) {\n    return item.json.rawBody;\n  }\n  return null;\n}\n\nfunction getSecret(envVar) {\n  const raw = (typeof $env !== 'undefined' && $env && $env[envVar]) ? String($env[envVar]).trim() : '';\n  if (!raw || raw.startsWith('REPLACE_WITH_')) return '';\n  return raw;\n}\n\nfunction verifyTimestampedHMAC(sigHeader, rawBuf, secret, maxAgeSec = 300) {\n  if (!sigHeader || !rawBuf || !secret) return false;\n  const m = /^t=(\\d+),v1=([0-9a-f]{64})$/i.exec(String(sigHeader).trim());\n  if (!m) return false;\n  const ts = Number(m[1]);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSec) return false;\n  const expected = crypto\n    .createHmac('sha256', secret)\n    .update(Buffer.concat([Buffer.from(`${m[1]}.`, 'utf8'), rawBuf]))\n    .digest();\n  const actual = Buffer.from(m[2], 'hex');\n  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);\n}\n\nconst items = $input.all();\nconst secret = getSecret('SPOOLHOOK_WEBHOOK_SECRET');\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const headers = normalizeHeaders(item.json.headers);\n  const body = item.json.body || item.json;\n  const sig = headers['x-spoolhook-signature'] || headers['x-hook-signature'] || '';\n  const spoolhookEventId = String(headers['x-spoolhook-event-id'] || '').trim();\n  const isReplay = String(headers['x-spoolhook-replay'] || '').trim().toLowerCase() === 'true';\n  const replayCount = Number.parseInt(String(headers['x-spoolhook-replay-count'] || '0'), 10) || 0;\n  const dedupeKey = String(headers['x-hook-dedupe-key'] || spoolhookEventId || body.event_id || '').trim();\n  const idempotencyKey = spoolhookEventId || dedupeKey || String(body.event_id || '').trim();\n  const rawBuf = await readRawBody(this, item, i);\n  const sigValid = verifyTimestampedHMAC(sig, rawBuf, secret, 300);\n\n  const eventType = String(body.event_type || 'lifecycle_other').trim();\n  const provider = String(body.provider || 'unknown').trim();\n  const rawMinor = body.amount_minor ?? body.amount_cents ?? 0;\n  const parsedMinor = Number(rawMinor);\n  const amountMinor = Number.isFinite(parsedMinor) ? Math.trunc(parsedMinor) : 0;\n  const currency = String(body.currency || 'USD').trim().toUpperCase();\n  const minorUnits = currencyMinorUnits(currency);\n  const vipThresholdMinor = 500 * (10 ** minorUnits);\n  const customerEmail = String(body.customer_email || 'unknown@example.com').trim().toLowerCase();\n  const orderRef = String(body.order_ref || body.event_id || 'n/a').trim();\n\n  out.push({\n    json: {\n      sig_valid: sigValid,\n      spoolhook_event_id: spoolhookEventId,\n      idempotency_key: idempotencyKey,\n      dedupe_key: dedupeKey,\n      is_replay: isReplay,\n      replay_count: replayCount,\n      event_id: String(body.event_id || idempotencyKey || ''),\n      provider,\n      event_type: eventType,\n      customer_email: customerEmail,\n      amount_minor: amountMinor,\n      currency,\n      currency_minor_units: minorUnits,\n      amount_formatted: formatMinorAmount(amountMinor, currency, minorUnits),\n      order_ref: orderRef,\n      is_high_value: amountMinor >= vipThresholdMinor,\n      occurred_at: String(body.occurred_at || new Date().toISOString()),\n      received_at: new Date().toISOString()\n    }\n  });\n}\nreturn out;\n"
       },
       "id": "code-verify-04",
       "name": "Verify Signature & Parse Canonical Event",
@@ -132,23 +132,6 @@
     },
     {
       "parameters": {
-        "respondWith": "json",
-        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"missing or malformed SpoolHook HMAC signature\"\n}",
-        "options": {
-          "responseCode": 401
-        }
-      },
-      "id": "resp-401-04",
-      "name": "Respond 401 Invalid Signature",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
-      "position": [
-        900,
-        180
-      ]
-    },
-    {
-      "parameters": {
         "operation": "read",
         "documentId": {
           "__rl": true,
@@ -187,7 +170,8 @@
           "name": "Google Sheets Account"
         }
       },
-      "alwaysOutputData": true
+      "alwaysOutputData": true,
+      "retryOnFail": false
     },
     {
       "parameters": {
@@ -304,17 +288,20 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "dedupe_key": "={{ $json.dedupe_key }}",
+            "idempotency_key": "={{ $json.idempotency_key }}",
+            "spoolhook_event_id": "={{ $json.spoolhook_event_id }}",
             "provider": "={{ $json.provider }}",
             "event_type": "={{ $json.event_type }}",
             "order_ref": "={{ $json.order_ref }}",
             "customer_email": "={{ $json.customer_email }}",
             "customer_segment": "={{ $json.customer_segment }}",
+            "amount_minor": "={{ $json.amount_minor }}",
+            "currency": "={{ $json.currency }}",
             "amount_formatted": "={{ $json.amount_formatted }}",
             "received_at": "={{ $json.received_at }}"
           },
           "matchingColumns": [
-            "dedupe_key"
+            "idempotency_key"
           ]
         },
         "options": {}
@@ -327,13 +314,15 @@
         1660,
         -240
       ],
-      "onError": "continueErrorOutput",
+      "onError": "continueRegularOutput",
       "credentials": {
         "googleSheetsOAuth2Api": {
           "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
           "name": "Google Sheets Account"
         }
-      }
+      },
+      "retryOnFail": false,
+      "alwaysOutputData": true
     },
     {
       "parameters": {
@@ -433,15 +422,18 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "dedupe_key": "={{ $json.dedupe_key }}",
+            "idempotency_key": "={{ $json.idempotency_key }}",
+            "spoolhook_event_id": "={{ $json.spoolhook_event_id }}",
             "provider": "={{ $json.provider }}",
             "order_ref": "={{ $json.order_ref }}",
             "customer_email": "={{ $json.customer_email }}",
+            "amount_minor": "={{ $json.amount_minor }}",
+            "currency": "={{ $json.currency }}",
             "amount_formatted": "={{ $json.amount_formatted }}",
             "received_at": "={{ $json.received_at }}"
           },
           "matchingColumns": [
-            "dedupe_key"
+            "idempotency_key"
           ]
         },
         "options": {}
@@ -454,13 +446,15 @@
         1660,
         -40
       ],
-      "onError": "continueErrorOutput",
+      "onError": "continueRegularOutput",
       "credentials": {
         "googleSheetsOAuth2Api": {
           "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
           "name": "Google Sheets Account"
         }
-      }
+      },
+      "retryOnFail": false,
+      "alwaysOutputData": true
     },
     {
       "parameters": {
@@ -504,16 +498,19 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "dedupe_key": "={{ $json.dedupe_key }}",
+            "idempotency_key": "={{ $json.idempotency_key }}",
+            "spoolhook_event_id": "={{ $json.spoolhook_event_id }}",
             "provider": "={{ $json.provider }}",
             "order_ref": "={{ $json.order_ref }}",
             "customer_email": "={{ $json.customer_email }}",
             "account_owner": "={{ $json.account_owner }}",
+            "amount_minor": "={{ $json.amount_minor }}",
+            "currency": "={{ $json.currency }}",
             "amount_formatted": "={{ $json.amount_formatted }}",
             "received_at": "={{ $json.received_at }}"
           },
           "matchingColumns": [
-            "dedupe_key"
+            "idempotency_key"
           ]
         },
         "options": {}
@@ -526,13 +523,15 @@
         1660,
         120
       ],
-      "onError": "continueErrorOutput",
+      "onError": "continueRegularOutput",
       "credentials": {
         "googleSheetsOAuth2Api": {
           "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
           "name": "Google Sheets Account"
         }
-      }
+      },
+      "retryOnFail": false,
+      "alwaysOutputData": true
     },
     {
       "parameters": {
@@ -576,14 +575,15 @@
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "dedupe_key": "={{ $json.dedupe_key }}",
+            "idempotency_key": "={{ $json.idempotency_key }}",
+            "spoolhook_event_id": "={{ $json.spoolhook_event_id }}",
             "provider": "={{ $json.provider }}",
             "event_type": "={{ $json.event_type }}",
             "customer_email": "={{ $json.customer_email }}",
             "received_at": "={{ $json.received_at }}"
           },
           "matchingColumns": [
-            "dedupe_key"
+            "idempotency_key"
           ]
         },
         "options": {}
@@ -596,47 +596,15 @@
         1660,
         280
       ],
-      "onError": "continueErrorOutput",
+      "onError": "continueRegularOutput",
       "credentials": {
         "googleSheetsOAuth2Api": {
           "id": "CREDENTIAL_GOOGLE_SHEETS_ID",
           "name": "Google Sheets Account"
         }
-      }
-    },
-    {
-      "parameters": {
-        "respondWith": "json",
-        "responseBody": "={\n  \"ok\": true,\n  \"crypto_shred\": true,\n  \"dedupe_key\": \"{{ $('Verify Signature & Parse Canonical Event').item.json.dedupe_key }}\",\n  \"event_type\": \"{{ $('Verify Signature & Parse Canonical Event').item.json.event_type }}\"\n}",
-        "options": {
-          "responseCode": 200
-        }
       },
-      "id": "resp-200-04",
-      "name": "Respond 200 OK (Crypto-Shred)",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
-      "position": [
-        2480,
-        -60
-      ]
-    },
-    {
-      "parameters": {
-        "respondWith": "json",
-        "responseBody": "{\n  \"ok\": false,\n  \"retryable\": true,\n  \"error\": \"downstream storage unavailable; SpoolHook will retry with backoff\"\n}",
-        "options": {
-          "responseCode": 500
-        }
-      },
-      "id": "resp-500-04",
-      "name": "Respond 500 Trigger Retry",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
-      "position": [
-        2480,
-        220
-      ]
+      "retryOnFail": false,
+      "alwaysOutputData": true
     },
     {
       "parameters": {},
@@ -730,7 +698,7 @@
         "genericAuthType": "httpBearerAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"name\": \"n8n-revenue-schema-normalizer\",\n  \"auth_mode\": \"hmac_hook\",\n  \"inbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.sieve_to_map_secret }}\",\n  \"outbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.map_to_spool_secret }}\",\n  \"forward_max_retries\": 2,\n  \"program\": {\n    \"maps\": {\n      \"stripe_event_map\": {\n        \"charge.succeeded\": \"payment_succeeded\",\n        \"charge.refunded\": \"refund_issued\",\n        \"charge.dispute.created\": \"dispute_opened\",\n        \"customer.subscription.deleted\": \"subscription_canceled\"\n      }\n    },\n    \"rules\": [\n      {\n        \"id\": \"normalize_stripe_billing\",\n        \"when\": { \"path\": \"$.type\", \"op\": \"exists\" },\n        \"outputs\": [\n          {\n            \"id\": \"spool_primary\",\n            \"mode\": \"primary\",\n            \"target_url\": \"{{ $json.ingest_url }}\",\n            \"format\": \"json\",\n            \"headers\": {\n              \"X-Hook-Dedupe-Key\": \"${$.data.object.id}|${$.type}\"\n            },\n            \"template\": {\n              \"event_id\": \"${$.id}\",\n              \"provider\": \"stripe\",\n              \"event_type\": \"${lookup_or('stripe_event_map', $.type, 'lifecycle_other')}\",\n              \"customer_email\": \"${coalesce($.data.object.billing_details.email, $.data.object.receipt_email, $.data.object.customer_email, $.data.object.evidence.customer_email_address, $.data.object.customer, 'unknown@example.com')}\",\n              \"amount_cents\": \"${coalesce($.data.object.amount, $.data.object.amount_paid, $.data.object.amount_due, $.data.object.plan.amount, $.data.object.items.data[0].price.unit_amount, 0)}\",\n              \"currency\": \"${coalesce($.data.object.currency, $.data.object.plan.currency, $.data.object.items.data[0].price.currency, 'usd')}\",\n              \"order_ref\": \"${$.data.object.id}\",\n              \"occurred_at\": \"${$.created}\"\n            }\n          }\n        ]\n      }\n    ]\n  }\n}",
+        "jsonBody": "={\n  \"name\": \"n8n-revenue-schema-normalizer\",\n  \"auth_mode\": \"hmac_hook\",\n  \"inbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.sieve_to_map_secret }}\",\n  \"outbound_secret\": \"{{ $('Pipeline Provisioning Config').item.json.map_to_spool_secret }}\",\n  \"forward_max_retries\": 2,\n  \"program\": {\n    \"maps\": {\n      \"stripe_event_map\": {\n        \"charge.succeeded\": \"payment_succeeded\",\n        \"charge.refunded\": \"refund_issued\",\n        \"charge.dispute.created\": \"dispute_opened\",\n        \"customer.subscription.deleted\": \"subscription_canceled\"\n      }\n    },\n    \"rules\": [\n      {\n        \"id\": \"normalize_stripe_billing\",\n        \"when\": { \"path\": \"$.type\", \"op\": \"exists\" },\n        \"outputs\": [\n          {\n            \"id\": \"spool_primary\",\n            \"mode\": \"primary\",\n            \"target_url\": \"{{ $json.ingest_url }}\",\n            \"format\": \"json\",\n            \"headers\": {\n              \"X-Hook-Dedupe-Key\": \"${$.data.object.id}|${$.type}\"\n            },\n            \"template\": {\n              \"event_id\": \"${$.id}\",\n              \"provider\": \"stripe\",\n              \"event_type\": \"${lookup_or('stripe_event_map', $.type, 'lifecycle_other')}\",\n              \"customer_email\": \"${coalesce($.data.object.billing_details.email, $.data.object.receipt_email, $.data.object.customer_email, $.data.object.evidence.customer_email_address, $.data.object.customer, 'unknown@example.com')}\",\n              \"amount_minor\": \"${coalesce($.data.object.amount, $.data.object.amount_paid, $.data.object.amount_due, $.data.object.plan.amount, $.data.object.items.data[0].price.unit_amount, 0)}\",\n              \"currency\": \"${coalesce($.data.object.currency, $.data.object.plan.currency, $.data.object.items.data[0].price.currency, 'usd')}\",\n              \"order_ref\": \"${$.data.object.id}\",\n              \"occurred_at\": \"${$.created}\"\n            }\n          }\n        ]\n      }\n    ]\n  }\n}",
         "options": {}
       },
       "id": "http-create-map-04",
@@ -965,7 +933,7 @@
         "genericAuthType": "httpBearerAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"event_ids\": []\n}",
+        "jsonBody": "{\n  \"all\": true\n}",
         "options": {}
       },
       "id": "http-dlq-replay-04",
@@ -1008,6 +976,180 @@
           "name": "Slack Account"
         }
       }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{\n  json: {\n    statusCode: 401,\n    body: {\n      ok: false,\n      error: 'missing or malformed SpoolHook HMAC signature'\n    }\n  }\n}];\n"
+      },
+      "id": "code-resp-401-04",
+      "name": "Prepare 401 Invalid Signature Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-if-pay-ok-04-noerr",
+              "leftValue": "={{ Boolean($json.error) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-if-pay-ok-04-noreplay",
+              "leftValue": "={{ Boolean($('Enrich Event with Customer Profile').item.json.is_replay) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-pay-ok-04",
+      "name": "Payment Ledger OK & Live?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1860,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-if-refund-ok-04-noerr",
+              "leftValue": "={{ Boolean($json.error) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-if-refund-ok-04-noreplay",
+              "leftValue": "={{ Boolean($('Enrich Event with Customer Profile').item.json.is_replay) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-refund-ok-04",
+      "name": "Refund Ledger OK & Live?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1860,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-if-dispute-ok-04-noerr",
+              "leftValue": "={{ Boolean($json.error) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-if-dispute-ok-04-noreplay",
+              "leftValue": "={{ Boolean($('Enrich Event with Customer Profile').item.json.is_replay) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-dispute-ok-04",
+      "name": "Dispute Ledger OK & Live?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1860,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst failed = items.find((it) => it && it.json && it.json.error);\nconst evt = $('Verify Signature & Parse Canonical Event').first()?.json || {};\nif (failed) {\n  return [{\n    json: {\n      statusCode: 500,\n      body: {\n        ok: false,\n        retryable: true,\n        idempotency_key: evt.idempotency_key || '',\n        error: 'downstream storage unavailable; SpoolHook will retry with backoff'\n      }\n    }\n  }];\n}\nreturn [{\n  json: {\n    statusCode: 200,\n    body: {\n      ok: true,\n      crypto_shred: true,\n      idempotency_key: evt.idempotency_key || '',\n      spoolhook_event_id: evt.spoolhook_event_id || '',\n      is_replay: Boolean(evt.is_replay),\n      event_type: evt.event_type || ''\n    }\n  }\n}];\n"
+      },
+      "id": "code-resp-final-04",
+      "name": "Build Deterministic Webhook Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2440,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      },
+      "id": "resp-webhook-04",
+      "name": "Respond Webhook Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2700,
+        -60
+      ]
     }
   ],
   "connections": {
@@ -1044,7 +1186,7 @@
         ],
         [
           {
-            "node": "Respond 401 Invalid Signature",
+            "node": "Prepare 401 Invalid Signature Response",
             "type": "main",
             "index": 0
           }
@@ -1109,14 +1251,7 @@
       "main": [
         [
           {
-            "node": "High-Value or VIP Payment?",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Respond 500 Trigger Retry",
+            "node": "Payment Ledger OK & Live?",
             "type": "main",
             "index": 0
           }
@@ -1145,7 +1280,7 @@
       "main": [
         [
           {
-            "node": "Respond 200 OK (Crypto-Shred)",
+            "node": "Build Deterministic Webhook Response",
             "type": "main",
             "index": 0
           }
@@ -1156,7 +1291,7 @@
       "main": [
         [
           {
-            "node": "Respond 200 OK (Crypto-Shred)",
+            "node": "Build Deterministic Webhook Response",
             "type": "main",
             "index": 0
           }
@@ -1167,14 +1302,7 @@
       "main": [
         [
           {
-            "node": "Notify Finance on Refund",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Respond 500 Trigger Retry",
+            "node": "Refund Ledger OK & Live?",
             "type": "main",
             "index": 0
           }
@@ -1185,7 +1313,7 @@
       "main": [
         [
           {
-            "node": "Respond 200 OK (Crypto-Shred)",
+            "node": "Build Deterministic Webhook Response",
             "type": "main",
             "index": 0
           }
@@ -1196,14 +1324,7 @@
       "main": [
         [
           {
-            "node": "Escalate Dispute to Risk Team",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Respond 500 Trigger Retry",
+            "node": "Dispute Ledger OK & Live?",
             "type": "main",
             "index": 0
           }
@@ -1214,7 +1335,7 @@
       "main": [
         [
           {
-            "node": "Respond 200 OK (Crypto-Shred)",
+            "node": "Build Deterministic Webhook Response",
             "type": "main",
             "index": 0
           }
@@ -1225,14 +1346,7 @@
       "main": [
         [
           {
-            "node": "Respond 200 OK (Crypto-Shred)",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Respond 500 Trigger Retry",
+            "node": "Build Deterministic Webhook Response",
             "type": "main",
             "index": 0
           }
@@ -1371,11 +1485,88 @@
           }
         ]
       ]
+    },
+    "Prepare 401 Invalid Signature Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Webhook Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment Ledger OK & Live?": {
+      "main": [
+        [
+          {
+            "node": "High-Value or VIP Payment?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Deterministic Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refund Ledger OK & Live?": {
+      "main": [
+        [
+          {
+            "node": "Notify Finance on Refund",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Deterministic Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispute Ledger OK & Live?": {
+      "main": [
+        [
+          {
+            "node": "Escalate Dispute to Risk Team",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Deterministic Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Deterministic Webhook Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Webhook Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "pinData": {},
   "settings": {
-    "executionOrder": "v1"
+    "executionOrder": "v1",
+    "executionTimeout": 12
   },
   "active": false,
   "tags": []
