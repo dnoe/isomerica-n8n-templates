@@ -88,6 +88,11 @@ Every template is validated to include:
    python3 scripts/validate_templates.py
    ```
 
+## SDKs, API Collections & Other No-Code Connectors
+
+- **TypeScript & Python SDKs + Make.com & Zapier Connectors:** [`github.com/dnoe/isomerica-sdks`](https://github.com/dnoe/isomerica-sdks) (zero-dependency typed SDKs for all 15 services with HMAC webhook verification, 16 Make.com blueprints, and 15 Zapier Platform CLI apps).
+- **Postman v2.1 & Bruno v1 Collections:** Available directly on every service at `https://<service>.dev/postman.json` and `https://<service>.dev/bruno.json` (`?download=1` for attachment download).
+
 ## License
 
 [MIT](LICENSE)
