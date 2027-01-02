@@ -1,0 +1,144 @@
+{
+  "name": "Rail CLM Demurrage Exposure & AEI Telemetry Alerts (RailHook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Rail CLM Demurrage & AEI Pipeline (RailHook)\n\nAutomate **railcar Car Location Message (CLM)** validation, free-time demurrage calculation, and **AEI tag** decoding.\n\n### How it works\n1. **Validate** inbound CLM / X12 214 / 404 rail events via `POST https://api.railhook.dev/v1/validate`.\n2. **Calculate Demurrage** via `POST https://api.railhook.dev/v1/clm/demurrage` using exact integer-cent accrual rules (zero float drift).\n3. **Route Alerts** returning `200 OK` with demurrage exposure when valid, or `422 Unprocessable Entity` with structural errors for carrier follow-up.\n\n### Setup\n1. Create an **HTTP Bearer Auth** credential using your `RAILHOOK_API_KEY` from `https://railhook.dev/#sandbox`.\n2. Attach the credential to both RailHook HTTP Request nodes.\n3. POST a CLM or rail EDI payload to the webhook trigger.",
+        "height": 380,
+        "width": 500,
+        "color": 3
+      },
+      "id": "note-overview-18",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-240, -340]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "railhook-clm-demurrage",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-rail-18",
+      "name": "Receive Rail CLM Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-120, 120],
+      "webhookId": "railhook-clm-demurrage-webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.railhook.dev/v1/validate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+        "options": {}
+      },
+      "id": "http-validate-18",
+      "name": "Validate Rail Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [140, 120]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-valid-18",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "if-valid-18",
+      "name": "Rail Message Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [380, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.railhook.dev/v1/clm/demurrage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Receive Rail CLM Event').first().json.body || $('Receive Rail CLM Event').first().json) }}",
+        "options": {}
+      },
+      "id": "http-demurrage-18",
+      "name": "Compute CLM Demurrage Exposure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, demurrage: $json }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-18",
+      "name": "Return Demurrage Summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [900, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, errors: $json.errors || [] }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "resp-err-18",
+      "name": "Return 422 Rail Errors",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 240]
+    }
+  ],
+  "connections": {
+    "Receive Rail CLM Event": {
+      "main": [[{"node": "Validate Rail Message", "type": "main", "index": 0}]]
+    },
+    "Validate Rail Message": {
+      "main": [[{"node": "Rail Message Valid?", "type": "main", "index": 0}]]
+    },
+    "Rail Message Valid?": {
+      "main": [
+        [{"node": "Compute CLM Demurrage Exposure", "type": "main", "index": 0}],
+        [{"node": "Return 422 Rail Errors", "type": "main", "index": 0}]
+      ]
+    },
+    "Compute CLM Demurrage Exposure": {
+      "main": [[{"node": "Return Demurrage Summary", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

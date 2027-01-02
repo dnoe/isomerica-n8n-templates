@@ -1,0 +1,153 @@
+{
+  "name": "DSCSA EPCIS 2.0 Aggregation Verifier & Quarantine Router (EpcisHook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## DSCSA EPCIS 2.0 Aggregation Verifier (EpcisHook)\n\nAutomate **FDA DSCSA** serialization checks, parent/child EPCIS 2.0 aggregation tree verification, and trading-partner quarantine routing.\n\n### How it works\n1. **Validate** inbound EPCIS 2.0 JSON-LD / XML via `POST https://api.epcishook.dev/v1/validate` (GS1 GTIN/SSCC/SGTIN check digits, disposition, and DSCSA profile rules).\n2. **Verify Aggregation Tree** via `POST https://api.epcishook.dev/v1/tree` to detect orphan cases, missing parent pallets, or duplicate serial numbers before receiving.\n3. **Route Decision** responds `200 OK` with verified tree summary, or `422 Unprocessable Entity` with quarantine error details for QA review.\n\n### Setup\n1. Create an **HTTP Bearer Auth** credential using your `EPCISHOOK_API_KEY` from `https://epcishook.dev/#sandbox`.\n2. Attach the credential to both EpcisHook HTTP Request nodes.\n3. Send an EPCIS 2.0 JSON-LD or XML event document to the webhook trigger.",
+        "height": 380,
+        "width": 500,
+        "color": 3
+      },
+      "id": "note-overview-17",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-240, -340]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "epcishook-dscsa-verify",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-epcis-17",
+      "name": "Receive EPCIS 2.0 Document",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-120, 120],
+      "webhookId": "epcishook-dscsa-verify-webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.epcishook.dev/v1/validate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "profile",
+              "value": "dscsa"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+        "options": {}
+      },
+      "id": "http-validate-17",
+      "name": "Validate DSCSA EPCIS Document",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [140, 120]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-valid-17",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "if-valid-17",
+      "name": "DSCSA Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [380, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.epcishook.dev/v1/tree",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Receive EPCIS 2.0 Document').first().json.body || $('Receive EPCIS 2.0 Document').first().json) }}",
+        "options": {}
+      },
+      "id": "http-tree-17",
+      "name": "Verify Aggregation Tree",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, status: 'release_to_inventory', tree: $json }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-17",
+      "name": "Release Verified Shipment",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [900, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, status: 'quarantine', errors: $json.errors || [] }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "resp-err-17",
+      "name": "Quarantine Invalid Shipment",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 240]
+    }
+  ],
+  "connections": {
+    "Receive EPCIS 2.0 Document": {
+      "main": [[{"node": "Validate DSCSA EPCIS Document", "type": "main", "index": 0}]]
+    },
+    "Validate DSCSA EPCIS Document": {
+      "main": [[{"node": "DSCSA Valid?", "type": "main", "index": 0}]]
+    },
+    "DSCSA Valid?": {
+      "main": [
+        [{"node": "Verify Aggregation Tree", "type": "main", "index": 0}],
+        [{"node": "Quarantine Invalid Shipment", "type": "main", "index": 0}]
+      ]
+    },
+    "Verify Aggregation Tree": {
+      "main": [[{"node": "Release Verified Shipment", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

@@ -76,6 +76,15 @@ Every template is validated to include:
 15. **Cross-Protocol 3-Way Match Reconciler (`joinhook.dev` PO + ASN + Invoice)**
     - File: [`wave4/15-cross-protocol-3way-match-reconciler-joinhook.json`](wave4/15-cross-protocol-3way-match-reconciler-joinhook.json)
     - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/15-cross-protocol-3way-match-reconciler-joinhook.json`
+16. **EU Battery Passport Annex XIII Validation, Role Split & GS1 QR (`dpphook.dev`)**
+    - File: [`wave4/16-eu-battery-passport-annex-xiii-compliance-split-and-qr-dpphook.json`](wave4/16-eu-battery-passport-annex-xiii-compliance-split-and-qr-dpphook.json)
+    - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/16-eu-battery-passport-annex-xiii-compliance-split-and-qr-dpphook.json`
+17. **DSCSA EPCIS 2.0 Aggregation Verifier & Quarantine Router (`epcishook.dev`)**
+    - File: [`wave4/17-dscsa-epcis-2-0-aggregation-verifier-and-quarantine-epcishook.json`](wave4/17-dscsa-epcis-2-0-aggregation-verifier-and-quarantine-epcishook.json)
+    - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/17-dscsa-epcis-2-0-aggregation-verifier-and-quarantine-epcishook.json`
+18. **Rail CLM Demurrage Exposure & AEI Telemetry Alerts (`railhook.dev`)**
+    - File: [`wave4/18-rail-clm-demurrage-and-aei-telemetry-alerts-railhook.json`](wave4/18-rail-clm-demurrage-and-aei-telemetry-alerts-railhook.json)
+    - Import URL: `https://raw.githubusercontent.com/dnoe/isomerica-n8n-templates/main/wave4/18-rail-clm-demurrage-and-aei-telemetry-alerts-railhook.json`
 
 ---
 
