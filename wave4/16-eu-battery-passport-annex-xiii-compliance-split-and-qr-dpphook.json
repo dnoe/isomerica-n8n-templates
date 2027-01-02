@@ -1,0 +1,182 @@
+{
+  "name": "EU Battery Passport Annex XIII Validation, Role Split & GS1 QR (DPPHook)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EU Battery Passport Pipeline (DPPHook)\n\nAutomate **Regulation (EU) 2023/1542 Annex XIII** compliance checks ahead of the **February 18, 2027** deadline.\n\n### How it works\n1. **Validate** inbound BatteryPass v5 JSON-LD via `POST https://api.dpphook.dev/v1/validate` (zero-float `int64` carbon math, recycled-content `bps` thresholds, GS1 Mod-10).\n2. **Split by Role** via `POST https://api.dpphook.dev/v1/split?role=public` so confidential fields (`cell_composition_bom`, `due_diligence_report_url`) are stripped fail-closed before publishing.\n3. **Generate QR** via `POST https://api.dpphook.dev/v1/qr` producing an ISO/IEC 18004 ECC-M SVG encoding the GS1 Digital Link URI.\n\n### Setup\n1. Create an **HTTP Bearer Auth** credential using your `DPPHOOK_API_KEY` from `https://dpphook.dev/#sandbox`.\n2. Attach the credential to all three DPPHook HTTP Request nodes.\n3. Send a BatteryPass v5 JSON-LD payload to the webhook trigger.",
+        "height": 380,
+        "width": 500,
+        "color": 3
+      },
+      "id": "note-overview-16",
+      "name": "Workflow Overview Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-240, -340]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dpphook-battery-passport",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-dpp-16",
+      "name": "Receive Battery Passport JSON",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-120, 120],
+      "webhookId": "dpphook-battery-passport-webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.dpphook.dev/v1/validate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "profile",
+              "value": "eu-battery-2027"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+        "options": {}
+      },
+      "id": "http-validate-16",
+      "name": "Validate Annex XIII Passport",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [140, 120]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-valid-16",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "if-valid-16",
+      "name": "Passport Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [380, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.dpphook.dev/v1/split",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "role",
+              "value": "public"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Receive Battery Passport JSON').first().json.body || $('Receive Battery Passport JSON').first().json) }}",
+        "options": {}
+      },
+      "id": "http-split-16",
+      "name": "Split Public View (Fail-Closed)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 20]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.dpphook.dev/v1/qr",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ uri: ($json.payload && $json.payload.id) || '' }) }}",
+        "options": {}
+      },
+      "id": "http-qr-16",
+      "name": "Generate GS1 Digital Link QR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, public_passport: $('Split Public View (Fail-Closed)').first().json.payload, qr_svg: $json.svg }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-ok-16",
+      "name": "Return Public Passport + QR",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1120, 20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, errors: $json.errors || [] }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "resp-err-16",
+      "name": "Return 422 Compliance Errors",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 240]
+    }
+  ],
+  "connections": {
+    "Receive Battery Passport JSON": {
+      "main": [[{"node": "Validate Annex XIII Passport", "type": "main", "index": 0}]]
+    },
+    "Validate Annex XIII Passport": {
+      "main": [[{"node": "Passport Valid?", "type": "main", "index": 0}]]
+    },
+    "Passport Valid?": {
+      "main": [
+        [{"node": "Split Public View (Fail-Closed)", "type": "main", "index": 0}],
+        [{"node": "Return 422 Compliance Errors", "type": "main", "index": 0}]
+      ]
+    },
+    "Split Public View (Fail-Closed)": {
+      "main": [[{"node": "Generate GS1 Digital Link QR", "type": "main", "index": 0}]]
+    },
+    "Generate GS1 Digital Link QR": {
+      "main": [[{"node": "Return Public Passport + QR", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}
